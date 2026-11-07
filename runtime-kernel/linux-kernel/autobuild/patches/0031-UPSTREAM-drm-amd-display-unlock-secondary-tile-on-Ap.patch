@@ -1,0 +1,192 @@
+From 720ebf01167f581e5e61ee72460d28ee0a9feb65 Mon Sep 17 00:00:00 2001
+From: Richard Lane <richardlanedev@gmail.com>
+Date: Mon, 30 Nov 2026 01:15:51 +0000
+Subject: [PATCH 031/620] UPSTREAM: drm/amd/display: unlock secondary tile on
+ Apple 4K/5K iMac panels
+
+Apple 21.5" 4K (iMac18,2, iMac19,2) and 27" 5K (iMac15,1, iMac17,1,
+iMac18,3, Polaris-based iMac19,1) Retina iMacs expose their internal
+panel as a 2x1 tiled display over an eDP root link and a secondary DP
+link. At boot, the panel TCON operates in single-pipe mode and holds the
+secondary DP link's HPD line low until unlocked via DPCD registers.
+
+Enable native tiled detection and link training for DCE < 12 Apple 4K/5K
+Retina iMac panels:
+- Latch the root eDP link via DPCD 0x4F1 prior to reading its EDID in
+  dm_helpers_read_local_edid() on Apple hardware (DCE < 12) so the
+  TCON exposes its full DisplayID tile properties even when Apple and
+  OpenCore Legacy Patcher (OCLP) EFI folders are absent.
+- Point the secondary DP dc_link to the root eDP dc_link
+  (apple_imac_peer) during EDID quirk matching on DCE < 12 iMac15,1
+  (AE01/02), iMac17,1 (AE05/06), iMac18,3 (AE11/12), iMac18,2/19,2
+  (AE19/1A), and Polaris-based iMac19,1 (AE25/26). Match both single
+  and tiled IDs while checking connector_signal == SIGNAL_TYPE_EDP so
+  only the root link sets the peer. DCE >= 12 support for Vega-based
+  iMac19,1/19,2, iMacPro1,1, and iMac20,x is documented as TODO.
+- Latch the secondary tile via DPCD 0x4F1  on the root eDP link when
+  probing the secondary link, allowing the secondary link to read its
+  EDID and populate DRM's DisplayID tile properties (has_tile,
+  tile_group, and tile_is_single_monitor).
+- Write the 3-byte Boot Camp source table (0x04, 0x1d, 0x03) to DPCD
+  0x310 in dpcd_set_source_specific_data() to unlock the secondary tile.
+- Unlatch both tiles (0x4F1) and clear DP_SOURCE_TABLE_REVISION (0x310)
+  and DP_EDP_CONFIGURATION_SET (0x10A) in amdgpu_dm_apple_imac_unlatch()
+  during dm_suspend() so the TCON returns to single-pipe mode for the
+  EFI boot screen across reboots.
+
+Reviewed-by: Alex Deucher <alexander.deucher@amd.com>
+Signed-off-by: Richard Lane <richardlanedev@gmail.com>
+Signed-off-by: Alex Deucher <alexander.deucher@amd.com>
+
+Signed-off-by: Mingcong Bai <jeffbai@aosc.io>
+---
+ .../gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c | 19 ++++++++++
+ .../amd/display/amdgpu_dm/amdgpu_dm_helpers.c | 35 +++++++++++++++++++
+ drivers/gpu/drm/amd/display/dc/dc.h           |  1 +
+ .../drm/amd/display/dc/link/link_detection.c  |  5 +++
+ .../dc/link/protocols/link_dp_capability.c    |  4 +++
+ 5 files changed, 64 insertions(+)
+
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+index 3ca3af44cd7f3..d857050600e76 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm.c
+@@ -1565,6 +1565,23 @@ static void dm_destroy_cached_state(struct amdgpu_device *adev)
+ 	dm->cached_state = NULL;
+ }
+ 
++static void amdgpu_dm_apple_imac_unlatch(struct dc *dc)
++{
++	const u8 zeros[3] = { 0 };
++
++	for (int i = 0; i < dc->link_count; i++) {
++		struct dc_link *link = dc->links[i];
++
++		if (link->apple_imac_peer) {
++			core_link_write_dpcd(link, DP_SOURCE_TABLE_REVISION, zeros, 3);
++			core_link_write_dpcd(link, DP_EDP_CONFIGURATION_SET, zeros, 1);
++			core_link_write_dpcd(link, 0x4F1, zeros, 1);
++			core_link_write_dpcd(link->apple_imac_peer, 0x4F1, zeros, 1);
++			break;
++		}
++	}
++}
++
+ static int dm_suspend(struct amdgpu_ip_block *ip_block)
+ {
+ 	struct amdgpu_device *adev = ip_block->adev;
+@@ -1632,6 +1649,8 @@ static int dm_suspend(struct amdgpu_ip_block *ip_block)
+ 
+ 	amdgpu_dm_hpd_rx_irq_work_suspend(dm);
+ 
++	amdgpu_dm_apple_imac_unlatch(dm->dc);
++
+ 	dc_set_power_state(dm->dc, DC_ACPI_CM_POWER_STATE_D3);
+ 
+ 	if (dm->dc->caps.ips_support && adev->in_s0ix)
+diff --git a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_helpers.c b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_helpers.c
+index f56e890d5ad50..89de2baca4f0d 100644
+--- a/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_helpers.c
++++ b/drivers/gpu/drm/amd/display/amdgpu_dm/amdgpu_dm_helpers.c
+@@ -29,6 +29,7 @@
+ #include <linux/string.h>
+ #include <linux/acpi.h>
+ #include <linux/i2c.h>
++#include <linux/dmi.h>
+ 
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_probe_helper.h>
+@@ -165,6 +166,31 @@ STATIC_IFN_KUNIT void apply_edid_quirks(struct dc_link *link, struct edid *edid,
+ 		drm_dbg_driver(dev, "Force FreeSync min to 60 Hz on panel id %X\n", panel_id);
+ 		edid_caps->panel_patch.force_freesync_min_hz = 60;
+ 		break;
++	/*
++	 * Workaround for Apple 21.5" 4K and 27" 5K iMac 2x1 tiled panels
++	 * (eDP root + secondary DP). Point secondary->apple_imac_peer to root
++	 * so detection/suspend can latch/unlatch the TCON via DPCD; match both
++	 * single/tiled IDs and gate on eDP so only root sets the peer.
++	 * IDs (Single/Tiled): iMac15,1 (AE01/02), iMac17,1 (AE05/06),
++	 * iMac18,3 (AE11/12), iMac18,2/19,2 (AE19/1A), iMac19,1 (AE25/26);
++	 * TODO (DCE >= 12): iMac19,1/19,2 Vega, iMacPro1,1 (AE1D/1E),
++	 * iMac20,x (AE31/32, AE35/36).
++	 */
++	case drm_edid_encode_panel_id('A', 'P', 'P', 0xAE01):
++	case drm_edid_encode_panel_id('A', 'P', 'P', 0xAE02):
++	case drm_edid_encode_panel_id('A', 'P', 'P', 0xAE05):
++	case drm_edid_encode_panel_id('A', 'P', 'P', 0xAE06):
++	case drm_edid_encode_panel_id('A', 'P', 'P', 0xAE11):
++	case drm_edid_encode_panel_id('A', 'P', 'P', 0xAE12):
++	case drm_edid_encode_panel_id('A', 'P', 'P', 0xAE19):
++	case drm_edid_encode_panel_id('A', 'P', 'P', 0xAE1A):
++	case drm_edid_encode_panel_id('A', 'P', 'P', 0xAE25):
++	case drm_edid_encode_panel_id('A', 'P', 'P', 0xAE26):
++		if (link->connector_signal == SIGNAL_TYPE_EDP &&
++		    link->ctx->dce_version < DCE_VERSION_12_0 &&
++		    (link->link_index ^ 1) < link->dc->link_count)
++			link->dc->links[link->link_index ^ 1]->apple_imac_peer = link;
++		break;
+ 	default:
+ 		return;
+ 	}
+@@ -1286,6 +1312,15 @@ enum dc_edid_status dm_helpers_read_local_edid(
+ 	if (link->dc->hwss.prepare_ddc)
+ 		link->dc->hwss.prepare_ddc(link);
+ 
++	if (link->connector_signal == SIGNAL_TYPE_EDP &&
++	    link->ctx->dce_version < DCE_VERSION_12_0 &&
++	    dmi_match(DMI_SYS_VENDOR, "Apple Inc.")) {
++		const char *product = dmi_get_system_info(DMI_PRODUCT_NAME);
++
++		if (product && str_has_prefix(product, "iMac"))
++			dm_helpers_dp_write_dpcd(ctx, link, 0x4F1, &(const uint8_t){1}, 1);
++	}
++
+ 	dm_helpers_wait_for_edid_ready(link, ddc);
+ 
+ 	/* some dongles read edid incorrectly the first time,
+diff --git a/drivers/gpu/drm/amd/display/dc/dc.h b/drivers/gpu/drm/amd/display/dc/dc.h
+index 871063f809dcf..e1124da55657a 100644
+--- a/drivers/gpu/drm/amd/display/dc/dc.h
++++ b/drivers/gpu/drm/amd/display/dc/dc.h
+@@ -1991,6 +1991,7 @@ struct dc_scratch_space {
+ 	bool skip_implict_edp_power_control;
+ 	bool forced_psr_active;
+ 	enum backlight_control_type backlight_control_type;
++	struct dc_link *apple_imac_peer;
+ };
+ 
+ struct dc {
+diff --git a/drivers/gpu/drm/amd/display/dc/link/link_detection.c b/drivers/gpu/drm/amd/display/dc/link/link_detection.c
+index 24f9ecd2acb3b..f864d36b3d9a0 100644
+--- a/drivers/gpu/drm/amd/display/dc/link/link_detection.c
++++ b/drivers/gpu/drm/amd/display/dc/link/link_detection.c
+@@ -1626,6 +1626,11 @@ bool link_detect_connection_type(struct dc_link *link, enum dc_connection_type *
+ 		}
+ 	}
+ 
++	if (*type == dc_connection_none && link->apple_imac_peer) {
++		core_link_write_dpcd(link->apple_imac_peer, 0x4F1, &(const uint8_t){1}, 1);
++		*type = dc_connection_single;
++	}
++
+ 	return true;
+ }
+ 
+diff --git a/drivers/gpu/drm/amd/display/dc/link/protocols/link_dp_capability.c b/drivers/gpu/drm/amd/display/dc/link/protocols/link_dp_capability.c
+index 8ff364d465de0..27dcef955436b 100644
+--- a/drivers/gpu/drm/amd/display/dc/link/protocols/link_dp_capability.c
++++ b/drivers/gpu/drm/amd/display/dc/link/protocols/link_dp_capability.c
+@@ -1495,6 +1495,10 @@ void dpcd_set_source_specific_data(struct dc_link *link)
+ 				link->dc->vendor_signature.data.raw,
+ 				sizeof(link->dc->vendor_signature.data.raw));
+ 	}
++
++	if (link->apple_imac_peer)
++		core_link_write_dpcd(link, DP_SOURCE_TABLE_REVISION,
++				     (const uint8_t[]){0x04, 0x1d, 0x03}, 3);
+ }
+ 
+ void dpcd_write_cable_id_to_dprx(struct dc_link *link)
+-- 
+2.56.1
+
