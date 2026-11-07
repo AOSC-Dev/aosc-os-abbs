@@ -1,0 +1,368 @@
+From a200c82a37bca83b59ea6a73f76531587f9b732c Mon Sep 17 00:00:00 2001
+From: Bibo Mao <maobibo@loongson.cn>
+Date: Tue, 22 Dec 2026 20:00:55 +0800
+Subject: [PATCH 209/626] FROMLIST: iommu/loongarch: Add page table mapping
+ support
+
+Add the page table walker and the map/unmap/iova_to_phys operations,
+including huge page support and page table teardown.
+
+Signed-off-by: Bibo Mao <maobibo@loongson.cn>
+
+Link: https://lore.kernel.org/loongarch/20261222120057.2134283-1-maobibo@loongson.cn/
+Signed-off-by: Mingcong Bai <jeffbai@aosc.io>
+---
+ drivers/iommu/loongarch/iommu.c | 308 +++++++++++++++++++++++++++++++-
+ 1 file changed, 307 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/iommu/loongarch/iommu.c b/drivers/iommu/loongarch/iommu.c
+index d396dc94bd127..3ab7776541ceb 100644
+--- a/drivers/iommu/loongarch/iommu.c
++++ b/drivers/iommu/loongarch/iommu.c
+@@ -261,6 +261,12 @@ static void loongarch_iommu_flush_iotlb_all(struct iommu_domain *domain)
+ 	spin_unlock(&ldomain->lock);
+ }
+ 
++static void loongarch_iommu_iotlb_sync(struct iommu_domain *domain,
++				struct iommu_iotlb_gather *gather)
++{
++	loongarch_iommu_flush_iotlb_all(domain);
++}
++
+ static void loongarch_domain_attach_dev(struct loongarch_iommu_info *info,
+ 					struct loongarch_iommu_dev_info *dev_data)
+ {
+@@ -371,6 +377,34 @@ static void loongarch_iommu_remove_domain(struct loongarch_iommu *iommu,
+ 	kfree(info);
+ }
+ 
++static void loongarch_iommu_free_pagetable(void *pgdir, int level)
++{
++	int i;
++	unsigned long *ptep, *pgtable, pte;
++
++	if (level == IOMMU_PGDIR_LEVEL1) {
++		iommu_free_pages(pgdir);
++		return;
++	}
++
++	ptep = pgdir;
++	for (i = 0; i < IOMMU_PTRS_PER_LEVEL; i++, ptep++) {
++		pte = READ_ONCE(*ptep);
++		if (!iommu_pte_present(pte))
++			continue;
++
++		if (iommu_pte_huge(pte)) {
++			WRITE_ONCE(*ptep, 0);
++			continue;
++		}
++
++		pgtable = phys_to_virt(*ptep & IOMMU_PAGE_MASK);
++		loongarch_iommu_free_pagetable(pgtable, level - 1);
++		WRITE_ONCE(*ptep, 0);
++	}
++	iommu_free_pages(pgdir);
++}
++
+ static struct iommu_domain *loongarch_iommu_domain_alloc(struct device *dev)
+ {
+ 	struct loongarch_iommu_domain *domain;
+@@ -442,7 +476,7 @@ static void loongarch_iommu_domain_free(struct iommu_domain *domain)
+ 		kfree(info);
+ 	}
+ 
+-	iommu_free_pages(ldomain->pgd);
++	loongarch_iommu_free_pagetable(ldomain->pgd, IOMMU_LEVEL_MAX);
+ 	ldomain->pgd = NULL;
+ 	kfree(ldomain);
+ }
+@@ -650,6 +684,274 @@ static int loongarch_iommu_attach_dev(struct iommu_domain *domain, struct device
+ 	return 0;
+ }
+ 
++static unsigned long *loongarch_iommu_get_ptep(void *pgdir, unsigned long vaddr, int level)
++{
++	int i;
++	unsigned long *ptep = NULL, *pgtable, pte;
++
++	pgtable = pgdir;
++	for (i = IOMMU_LEVEL_MAX - 1; i >= level; i--) {
++		ptep = iommu_pte_offset(pgtable, vaddr, i);
++		pte = READ_ONCE(*ptep);
++
++		/* vaddr is not mapped */
++		if (!iommu_pte_present(pte))
++			break;
++
++		if (iommu_pte_huge(pte))
++			break;
++
++		if (i == level)
++			break;
++
++		pgtable = phys_to_virt(pte & IOMMU_PAGE_MASK);
++	}
++
++	return ptep;
++}
++
++static int loongarch_iommu_alloc_pgdir(struct loongarch_iommu_domain *domain,
++				unsigned long *ptep, gfp_t gfp)
++{
++	void *addr;
++	unsigned long pte;
++
++	addr = iommu_alloc_pages_node_sz(domain->node, gfp, IOMMU_PAGE_SIZE);
++	if (!addr)
++		return -ENOMEM;
++
++	pte = virt_to_phys(addr) & IOMMU_PAGE_MASK;
++	pte |= IOMMU_PTE_RW;
++	/* update pdir entry after pte entry */
++	smp_wmb();
++	WRITE_ONCE(*ptep, pte);
++	return 0;
++}
++
++static int loongarch_iommu_split_huge(struct loongarch_iommu_domain *domain,
++				unsigned long *pdir, gfp_t gfp)
++{
++	unsigned long *ptep, pte;
++	void *addr;
++	int i;
++
++	addr = iommu_alloc_pages_node_sz(domain->node, gfp, IOMMU_PAGE_SIZE);
++	if (!addr)
++		return -ENOMEM;
++
++	pte = READ_ONCE(*pdir) & IOMMU_HPAGE_MASK;
++	pte |= IOMMU_PTE_RW;
++	ptep = (unsigned long *)addr;
++	for (i = 0; i < IOMMU_PTRS_PER_LEVEL; i++) {
++		WRITE_ONCE(*ptep, pte);
++		ptep++;
++		pte += IOMMU_PAGE_SIZE;
++	}
++
++	pte = virt_to_phys(addr) & IOMMU_PAGE_MASK;
++	pte |= IOMMU_PTE_RW;
++	/* update pdir entry after pte entry */
++	smp_wmb();
++	WRITE_ONCE(*pdir, pte);
++	return 0;
++}
++
++static size_t loongarch_iommu_vmap(struct loongarch_iommu_domain *domain, void *pgdir,
++				unsigned long start, unsigned long end,
++				phys_addr_t paddr, int level, gfp_t gfp)
++{
++	unsigned long next, old, step;
++	unsigned long pte, *ptep, *pgtable;
++	size_t size;
++	bool split, mkhuge, mayhuge;
++	int ret;
++
++	old = start;
++	level -= 1;
++	ptep = iommu_pte_offset(pgdir, start, level);
++	if (level == IOMMU_PGDIR_LEVEL0) {
++		do {
++			pte =  paddr | IOMMU_PTE_RW;
++			WRITE_ONCE(*ptep, pte);
++			ptep++;
++			start += IOMMU_PAGE_SIZE;
++			paddr += IOMMU_PAGE_SIZE;
++		} while (start < end);
++
++		return start - old;
++	}
++
++	if ((start ^ paddr) & (IOMMU_HPAGE_SIZE - 1))
++		mayhuge = false;
++	else
++		mayhuge = true;
++
++	do {
++		next = iommu_ptable_end(start, end, level);
++		step = next - start;
++		split = mkhuge = false;
++		pte = READ_ONCE(*ptep);
++		if (level == IOMMU_PGDIR_LEVEL1) {
++			if (mayhuge && !(step & (IOMMU_HPAGE_SIZE - 1))) {
++				if (!iommu_pte_present(pte) || iommu_pte_huge(pte))
++					mkhuge = true;
++			} else if (iommu_pte_present(pte) && iommu_pte_huge(pte))
++				split = true;
++		}
++
++		if (split) {
++			ret = loongarch_iommu_split_huge(domain, ptep, gfp);
++			if (ret < 0)
++				break;
++
++			pte = READ_ONCE(*ptep);
++		}
++
++		if (mkhuge) {
++			pte =  (paddr & IOMMU_HPAGE_MASK) | IOMMU_PTE_RW | IOMMU_PTE_HUGE;
++			WRITE_ONCE(*ptep, pte);
++		} else {
++			if (!iommu_pte_present(pte)) {
++				ret = loongarch_iommu_alloc_pgdir(domain, ptep, gfp);
++				if (ret < 0)
++					break;
++
++				pte = READ_ONCE(*ptep);
++			}
++
++			pgtable = phys_to_virt(pte & IOMMU_PAGE_MASK);
++			size = loongarch_iommu_vmap(domain, pgtable, start,
++						next, paddr, level, gfp);
++			if ((start + size) != next) {
++				start += size;
++				break;
++			}
++		}
++
++		ptep++;
++		paddr += step;
++		start = next;
++	} while (start < end);
++
++	return start - old;
++}
++
++static size_t loongarch_iommu_vunmap(struct loongarch_iommu_domain *domain, void *pgdir,
++				unsigned long start, unsigned long end, int level)
++{
++	unsigned long next, old;
++	unsigned long *ptep, *pgtable, pte;
++	size_t size;
++	int ret;
++
++	old = start;
++	level -= 1;
++	ptep = iommu_pte_offset(pgdir, start, level);
++	if (level == IOMMU_PGDIR_LEVEL0) {
++		do {
++			WRITE_ONCE(*ptep, 0);
++			ptep++;
++			start += IOMMU_PAGE_SIZE;
++		} while (start < end);
++		return start - old;
++	}
++
++	do {
++		next = iommu_ptable_end(start, end, level);
++		pte = READ_ONCE(*ptep);
++		if (!iommu_pte_present(pte))
++			continue;
++
++		if (iommu_pte_huge(pte) && (next - start) < IOMMU_HPAGE_SIZE) {
++			ret = loongarch_iommu_split_huge(domain, ptep, GFP_KERNEL_ACCOUNT);
++			if (ret < 0)
++				break;
++
++			/* reload PTE after split huge */
++			pte = READ_ONCE(*ptep);
++		}
++
++		if (iommu_pte_huge(pte))
++			WRITE_ONCE(*ptep, 0);
++		else {
++			pgtable = phys_to_virt(pte & IOMMU_PAGE_MASK);
++			size = loongarch_iommu_vunmap(domain, pgtable, start, next, level);
++			if ((start + size) != next) {
++				start += size;
++				break;
++			}
++
++			if (size == IOMMU_LEVEL_SIZE(level)) {
++				iommu_free_pages(pgtable);
++				WRITE_ONCE(*ptep, 0);
++			}
++		}
++	} while (ptep++, start = next, start < end);
++
++	return start - old;
++}
++
++static int loongarch_iommu_map_pages(struct iommu_domain *domain, unsigned long iova,
++				phys_addr_t paddr, size_t pgsize,
++				size_t pgcount, int prot, gfp_t gfp,
++				size_t *mapped)
++{
++	struct loongarch_iommu_domain *ldomain = to_loongarch_iommu_domain(domain);
++	size_t len = pgsize * pgcount, map_size;
++
++	paddr &= IOMMU_PAGE_MASK;
++	map_size = loongarch_iommu_vmap(ldomain, ldomain->pgd, iova,
++					iova + len, paddr, IOMMU_LEVEL_MAX,
++					gfp);
++	if (map_size != len)
++		return -EFAULT;
++
++	if (mapped)
++		*mapped = len;
++
++	return 0;
++}
++
++static size_t loongarch_iommu_unmap_pages(struct iommu_domain *domain,
++				unsigned long iova, size_t pgsize,
++				size_t pgcount,
++				struct iommu_iotlb_gather *gather)
++{
++	struct loongarch_iommu_domain *ldomain = to_loongarch_iommu_domain(domain);
++	size_t len = pgsize * pgcount, unmap_len;
++
++	unmap_len = loongarch_iommu_vunmap(ldomain, ldomain->pgd, iova, iova + len,
++					IOMMU_LEVEL_MAX);
++	return unmap_len;
++}
++
++static phys_addr_t loongarch_iommu_iova_to_phys(struct iommu_domain *domain,
++						dma_addr_t vaddr)
++{
++	struct loongarch_iommu_domain *ldomain = to_loongarch_iommu_domain(domain);
++	phys_addr_t phys;
++	unsigned long page_size, page_mask;
++	unsigned long *ptep, pte;
++
++	ptep = loongarch_iommu_get_ptep(ldomain->pgd, vaddr, IOMMU_PGDIR_LEVEL0);
++	pte = READ_ONCE(*ptep);
++
++	if (!iommu_pte_present(pte))
++		return 0;
++
++	if (iommu_pte_huge(pte)) {
++		page_size = IOMMU_HPAGE_SIZE;
++		page_mask = IOMMU_HPAGE_MASK;
++	} else {
++		page_size = IOMMU_PAGE_SIZE;
++		page_mask = IOMMU_PAGE_MASK;
++	}
++
++	phys = pte & page_mask;
++	phys |= vaddr & (page_size - 1);
++	return phys;
++}
++
+ static int loongarch_iommu_def_domain_type(struct device *dev)
+ {
+ 	return IOMMU_DOMAIN_IDENTITY;
+@@ -739,7 +1041,11 @@ static const struct iommu_ops loongarch_iommu_ops = {
+ 	.owner = THIS_MODULE,
+ 	.default_domain_ops = &(const struct iommu_domain_ops) {
+ 		.attach_dev	 = loongarch_iommu_attach_dev,
++		.map_pages	 = loongarch_iommu_map_pages,
++		.unmap_pages	 = loongarch_iommu_unmap_pages,
++		.iova_to_phys	 = loongarch_iommu_iova_to_phys,
+ 		.flush_iotlb_all = loongarch_iommu_flush_iotlb_all,
++		.iotlb_sync	 = loongarch_iommu_iotlb_sync,
+ 		.free		 = loongarch_iommu_domain_free,
+ 	}
+ };
+-- 
+2.56.1
+
