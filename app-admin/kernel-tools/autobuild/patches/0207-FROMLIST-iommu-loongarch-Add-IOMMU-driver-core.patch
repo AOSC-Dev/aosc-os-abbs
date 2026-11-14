@@ -1,0 +1,495 @@
+From ac5b581150641302b25e5122f6798e4a77995c16 Mon Sep 17 00:00:00 2001
+From: Bibo Mao <maobibo@loongson.cn>
+Date: Tue, 22 Dec 2026 20:00:53 +0800
+Subject: [PATCH 207/626] FROMLIST: iommu/loongarch: Add IOMMU driver core
+
+Add the basic LoongArch IOMMU driver, including PCI probe and remove,
+IOMMU device registration, firmware lookup for PCI devices, and an
+identity domain for devices that use the default passthrough domain.
+
+Signed-off-by: Bibo Mao <maobibo@loongson.cn>
+
+Link: https://lore.kernel.org/loongarch/20261222120057.2134283-1-maobibo@loongson.cn/
+Signed-off-by: Mingcong Bai <jeffbai@aosc.io>
+---
+ drivers/iommu/loongarch/iommu.c | 290 ++++++++++++++++++++++++++++++++
+ drivers/iommu/loongarch/iommu.h | 170 +++++++++++++++++++
+ 2 files changed, 460 insertions(+)
+ create mode 100644 drivers/iommu/loongarch/iommu.c
+ create mode 100644 drivers/iommu/loongarch/iommu.h
+
+diff --git a/drivers/iommu/loongarch/iommu.c b/drivers/iommu/loongarch/iommu.c
+new file mode 100644
+index 0000000000000..d44cdb550005c
+--- /dev/null
++++ b/drivers/iommu/loongarch/iommu.c
+@@ -0,0 +1,290 @@
++// SPDX-License-Identifier: GPL-2.0
++
++#include <linux/printk.h>
++#include <linux/device.h>
++#include <linux/errno.h>
++#include <linux/list.h>
++#include <linux/spinlock.h>
++#include <linux/iommu.h>
++#include <linux/sizes.h>
++#include <linux/delay.h>
++#include <linux/slab.h>
++#include <linux/pci.h>
++#include <linux/acpi.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/io.h>
++#include <linux/interrupt.h>
++#include <linux/err.h>
++#include <linux/pci_regs.h>
++#include "../iommu-pages.h"
++#include "iommu.h"
++
++/* list of all loongarch IOMMUs in the system */
++static LIST_HEAD(loongarch_iommu_list);
++static DEFINE_SPINLOCK(loongarch_iommu_lock);
++static const struct iommu_ops loongarch_iommu_ops;
++#define iommu_writel(iommu, off, val)		writel(val, iommu->vaddr + off)
++#define iommu_readl(iommu, off)			readl(iommu->vaddr + off)
++#define IOMMU_DELAY_LOOPS			20
++#define LOOP_DELAY_NSEC				40
++
++static int loongarch_iommu_flush_iotlb(struct loongarch_iommu *iommu)
++{
++	u32 retry = 0;
++	u32 val;
++
++	/* Flush all tlb */
++	spin_lock(&iommu->hw_lock);
++	val = iommu_readl(iommu, LA_IOMMU_IOTLB_CTRL1);
++	val &= ~0x1f;
++	val |= IOTLB_CTRL1_CMD_FLUSH_ALL;
++	iommu_writel(iommu, LA_IOMMU_IOTLB_CTRL1, val);
++
++	ndelay(LOOP_DELAY_NSEC);
++	val = iommu_readl(iommu, LA_IOMMU_IOTLB_CTRL1);
++	while (val & IOTLB_CTRL1_BUSY) {
++		if (retry == IOMMU_DELAY_LOOPS) {
++			pr_err("LA-IOMMU: %s iotlb flush busy\n", __func__);
++			spin_unlock(&iommu->hw_lock);
++			return -EIO;
++		}
++
++		retry++;
++		ndelay(LOOP_DELAY_NSEC);
++		val = iommu_readl(iommu, LA_IOMMU_IOTLB_CTRL1);
++	}
++
++	spin_unlock(&iommu->hw_lock);
++	return 0;
++}
++
++static struct loongarch_iommu *loongarch_iommu_from_fwnode(struct fwnode_handle *fwnode)
++{
++	struct loongarch_iommu *iommu;
++
++	spin_lock(&loongarch_iommu_lock);
++	list_for_each_entry(iommu, &loongarch_iommu_list, list)
++		if (device_match_fwnode(iommu->dev, fwnode)) {
++			spin_unlock(&loongarch_iommu_lock);
++			return iommu;
++		}
++
++	spin_unlock(&loongarch_iommu_lock);
++	return NULL;
++}
++
++static struct iommu_device *loongarch_iommu_probe_device(struct device *dev)
++{
++	struct iommu_fwspec *fwspec = dev_iommu_fwspec_get(dev);
++	struct loongarch_iommu *iommu;
++	struct loongarch_iommu_dev_info *dev_data;
++	struct pci_dev *pdev;
++	struct pci_bus *bus;
++
++	if (WARN_ON_ONCE(dev_iommu_priv_get(dev)))
++		return ERR_PTR(-EBUSY);
++
++	if (!dev_is_pci(dev))
++		return NULL;
++
++	if (!fwspec)
++		return ERR_PTR(-ENODEV);
++
++	iommu = loongarch_iommu_from_fwnode(fwspec->iommu_fwnode);
++	if (!iommu)
++		return ERR_PTR(-ENODEV);
++
++	dev_data = kzalloc_obj(*dev_data);
++	if (!dev_data)
++		return ERR_PTR(-ENOMEM);
++
++	pdev = to_pci_dev(dev);
++	bus = pdev->bus;
++	dev_data->dev = dev;
++	dev_data->iommu = iommu;
++	dev_data->bdf = PCI_DEVID(bus->number, pdev->devfn);
++	dev_data->index = MAX_ATTACHED_DEV_ID;
++	dev_iommu_priv_set(dev, dev_data);
++	return &iommu->iommu_dev;
++}
++
++static struct iommu_group *loongarch_iommu_device_group(struct device *dev)
++{
++	/* non-pci iommu device not supported */
++	if (!dev_is_pci(dev))
++		return NULL;
++
++	return pci_device_group(dev);
++}
++
++static void loongarch_iommu_release_device(struct device *dev)
++{
++	struct loongarch_iommu_dev_info *dev_data;
++
++	dev_data = dev_iommu_priv_get(dev);
++	if (!dev_data)
++		return;
++
++	dev_iommu_priv_set(dev, NULL);
++	kfree(dev_data);
++}
++
++static int loongarch_iommu_def_domain_type(struct device *dev)
++{
++	return IOMMU_DOMAIN_IDENTITY;
++}
++
++static bool loongarch_iommu_capable(struct device *dev, enum iommu_cap cap)
++{
++	switch (cap) {
++	case IOMMU_CAP_CACHE_COHERENCY:
++		return true;
++	default:
++		return false;
++	}
++}
++
++static int loongarch_iommu_attach_dev_identity(struct iommu_domain *domain,
++					struct device *dev,
++					struct iommu_domain *old)
++{
++	return 0;
++}
++
++static const struct iommu_domain_ops loongarch_identity_ops = {
++	.attach_dev = loongarch_iommu_attach_dev_identity,
++};
++
++static struct iommu_domain loongarch_identity_domain = {
++	.type = IOMMU_DOMAIN_IDENTITY,
++	.ops = &loongarch_identity_ops,
++};
++
++static const struct iommu_ops loongarch_iommu_ops = {
++	.identity_domain = &loongarch_identity_domain,
++	.capable = loongarch_iommu_capable,
++	.probe_device = loongarch_iommu_probe_device,
++	.release_device = loongarch_iommu_release_device,
++	.device_group = loongarch_iommu_device_group,
++	.def_domain_type = loongarch_iommu_def_domain_type,
++	.owner = THIS_MODULE,
++};
++
++static void loongarch_iommu_cleanup(struct loongarch_iommu *iommu)
++{
++	if (!iommu)
++		return;
++
++	kfree(iommu->device_map);
++	iommu->device_map = NULL;
++	kfree(iommu->domain_map);
++	iommu->domain_map = NULL;
++
++	spin_lock(&loongarch_iommu_lock);
++	list_del(&iommu->list);
++	spin_unlock(&loongarch_iommu_lock);
++	iommu->pdev = NULL;
++	iommu->vaddr = NULL;
++	kfree(iommu);
++}
++
++static int loongarch_iommu_probe(struct pci_dev *pdev,
++				const struct pci_device_id *ent)
++{
++	int ret;
++	struct loongarch_iommu *iommu;
++
++	ret = pcim_enable_device(pdev);
++	if (ret)
++		return ret;
++
++	iommu = kzalloc_obj(*iommu);
++	if (iommu == NULL)
++		return -ENOMEM;
++
++	/* Add IOMMU to internal data structures */
++	spin_lock_init(&iommu->domain_lock);
++	spin_lock_init(&iommu->device_lock);
++	spin_lock_init(&iommu->hw_lock);
++	INIT_LIST_HEAD(&iommu->dom_list);
++	spin_lock(&loongarch_iommu_lock);
++	list_add_tail(&iommu->list, &loongarch_iommu_list);
++	spin_unlock(&loongarch_iommu_lock);
++
++	iommu->dev	= &pdev->dev;
++	iommu->devid   = pci_dev_id(pdev);
++	iommu->segment = pci_domain_nr(pdev->bus);
++	iommu->pdev = pdev;
++	iommu->vaddr = pcim_iomap(pdev, 0, 0);
++	if (iommu->vaddr == NULL) {
++		ret = -ENOMEM;
++		pci_err(pdev, "Fail to map bar0\n");
++		goto err;
++	}
++
++	iommu->domain_map = bitmap_zalloc(MAX_DOMAIN_ID, GFP_KERNEL);
++	if (iommu->domain_map == NULL) {
++		ret = -ENOMEM;
++		pci_err(pdev, "Fail to alloc domain bitmap\n");
++		goto err;
++	}
++
++	iommu->device_map = bitmap_zalloc(MAX_ATTACHED_DEV_ID, GFP_KERNEL);
++	if (iommu->device_map == NULL) {
++		ret = -ENOMEM;
++		pci_err(pdev, "Fail to alloc devtable bitmap\n");
++		goto err;
++	}
++
++	ret = iommu_device_sysfs_add(&iommu->iommu_dev, &pdev->dev,
++			NULL, "iovt-%#x-%#x", iommu->segment, iommu->devid);
++	if (ret) {
++		pci_err(pdev, "Fail to add sysfs\n");
++		goto err;
++	}
++
++	loongarch_iommu_flush_iotlb(iommu);
++	ret = iommu_device_register(&iommu->iommu_dev, &loongarch_iommu_ops, &pdev->dev);
++	if (ret) {
++		pci_err(pdev, "Fail to register iommu\n");
++		iommu_device_sysfs_remove(&iommu->iommu_dev);
++		goto err;
++	}
++
++	dev_set_drvdata(&pdev->dev, iommu);
++	return 0;
++
++err:
++	loongarch_iommu_cleanup(iommu);
++	return ret;
++}
++
++static void loongarch_iommu_remove(struct pci_dev *pdev)
++{
++	struct loongarch_iommu *iommu;
++
++	iommu = dev_get_drvdata(&pdev->dev);
++	if (iommu) {
++		iommu_device_unregister(&iommu->iommu_dev);
++		iommu_device_sysfs_remove(&iommu->iommu_dev);
++		loongarch_iommu_cleanup(iommu);
++		dev_set_drvdata(&pdev->dev, NULL);
++	}
++}
++
++static const struct pci_device_id loongson_iommu_pci_tbl[] = {
++	{ PCI_DEVICE(0x14, 0x3c0f) },
++	{ PCI_DEVICE(0x14, 0x7a1f) },
++	{ 0, }
++};
++MODULE_DEVICE_TABLE(pci, loongson_iommu_pci_tbl);
++
++static struct pci_driver loongarch_iommu_driver = {
++	.name = "loongarch-iommu",
++	.id_table = loongson_iommu_pci_tbl,
++	.probe	= loongarch_iommu_probe,
++	.remove	= loongarch_iommu_remove,
++};
++
++builtin_pci_driver(loongarch_iommu_driver);
+diff --git a/drivers/iommu/loongarch/iommu.h b/drivers/iommu/loongarch/iommu.h
+new file mode 100644
+index 0000000000000..df73d76d64e87
+--- /dev/null
++++ b/drivers/iommu/loongarch/iommu.h
+@@ -0,0 +1,170 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++
++#ifndef LOONGARCH_IOMMU_H
++#define LOONGARCH_IOMMU_H
++
++#include <linux/device.h>
++#include <linux/errno.h>
++#include <linux/list.h>
++#include <linux/spinlock.h>
++#include <linux/iommu.h>
++#include <linux/sizes.h>
++#include <asm/addrspace.h>
++#include <linux/io.h>
++
++/* Bit value definition for I/O PTE fields */
++#define IOMMU_PTE_PRESENT		(1ULL << 0)	/* Present */
++#define IOMMU_PTE_HUGE			(1ULL << 1)	/* HugePage */
++#define IOMMU_PTE_READ			(1ULL << 2)	/* Readable */
++#define IOMMU_PTE_WRITE			(1ULL << 3)	/* Writeable */
++#define IOMMU_PTE_RW			(IOMMU_PTE_PRESENT | IOMMU_PTE_READ | IOMMU_PTE_WRITE)
++#define iommu_pte_present(pte)		(pte & IOMMU_PTE_PRESENT)
++#define iommu_pte_huge(pte)		(pte & IOMMU_PTE_HUGE)
++
++/* IOMMU page table */
++#define IOMMU_IOVA_WIDTH		47
++#define IOMMU_PAGE_SHIFT		PAGE_SHIFT
++#define IOMMU_PAGE_SIZE			(1UL << IOMMU_PAGE_SHIFT)
++#define IOMMU_PAGE_MASK			(~(IOMMU_PAGE_SIZE - 1))
++#define IOMMU_LEVEL_STRIDE		(IOMMU_PAGE_SHIFT - 3)
++#define IOMMU_PTRS_PER_LEVEL		(IOMMU_PAGE_SIZE >> 3)
++#define IOMMU_LEVEL_SHIFT(n)		(((n) * IOMMU_LEVEL_STRIDE) + IOMMU_PAGE_SHIFT)
++#define IOMMU_LEVEL_SIZE(n)		(1UL << IOMMU_LEVEL_SHIFT(n))
++#define IOMMU_LEVEL_MASK(n)		(~(IOMMU_LEVEL_SIZE(n) - 1))
++
++#define IOMMU_PGDIR_LEVEL0		0
++#define IOMMU_PGDIR_LEVEL1		1
++#define IOMMU_PGDIR_LEN			(IOMMU_IOVA_WIDTH - IOMMU_PAGE_SHIFT)
++#define IOMMU_LEVEL_MAX			DIV_ROUND_UP(IOMMU_PGDIR_LEN, IOMMU_LEVEL_STRIDE)
++#define IOMMU_HPAGE_SIZE		IOMMU_LEVEL_SIZE(IOMMU_PGDIR_LEVEL1)
++#define IOMMU_HPAGE_MASK		IOMMU_LEVEL_MASK(IOMMU_PGDIR_LEVEL1)
++
++#define iommu_ptable_end(addr, end, level)					\
++({	unsigned long __boundary = ((addr) + IOMMU_LEVEL_SIZE(level)) &		\
++						 IOMMU_LEVEL_MASK(level);	\
++	(__boundary - 1 < (end) - 1) ? __boundary : (end);			\
++})
++
++/* To find an entry in an iommu page table directory */
++#define iommu_page_index(addr, level)		\
++		(((addr) >> ((level * IOMMU_LEVEL_STRIDE) + IOMMU_PAGE_SHIFT))	\
++			& (IOMMU_PTRS_PER_LEVEL - 1))
++
++/* IOMMU register definition */
++#define LA_IOMMU_IOTLB_CTRL1		0x14
++#define  IOTLB_CTRL1_CMD_SHIFT		0
++#define   IOTLB_CTRL1_CMD_WRITE		0
++#define   IOTLB_CTRL1_CMD_READ		2
++#define   IOTLB_CTRL1_CMD_FLUSH_DOMAIN	4
++#define   IOTLB_CTRL1_CMD_FLUSH_ALL	5
++#define  IOTLB_CTRL1_RW_SHIFT		8
++#define   IOTLB_CTRL1_READ		(1 << IOTLB_CTRL1_RW_SHIFT)
++#define   IOTLB_CTRL1_WRITE		(0 << IOTLB_CTRL1_RW_SHIFT)
++#define  IOTLB_CTRL1_BUSY_SHIFT		16
++#define  IOTLB_CTRL1_BUSY		(1 << IOTLB_CTRL1_BUSY_SHIFT)
++#define  IOTLB_CTRL1_VALID_SHIFT	31
++#define LA_IOMMU_DEV_CTRL0		0x18
++#define  DEV_CTRL0_BDF_SHIFT		0
++#define  DEV_CTRL0_DOMAIN_SHIFT		16
++#define  DEV_CTRL0_VALID_SHIFT		20
++#define  DEV_CTRL0_INDEX_SHIFT		24
++#define LA_IOMMU_DEV_CTRL1		0x1C
++#define  DEV_CTRL1_WRITE		0
++#define  DEV_CTRL1_READ			1
++
++/*
++ * Physical PGD address with one DOMAIN
++ * 00x20 - 0xA0 to support max 16 domain
++ */
++#define LA_IOMMU_PGD0_LO		0x20
++#define LA_IOMMU_PGD0_HI		0x24
++#define LA_IOMMU_PGD_LO(x)		(LA_IOMMU_PGD0_LO + (x) * 8)
++#define LA_IOMMU_PGD_HI(x)		(LA_IOMMU_PGD0_HI + (x) * 8)
++
++/*
++ * Page table walker DIR1/DIR3 with one DOMAIN
++ * 0xA0 - 0xE0 to support max 16 domain
++ */
++#define LA_IOMMU_DIR_CTRL0		0xA0
++#define LA_IOMMU_DIR_CTRL(x)		(LA_IOMMU_DIR_CTRL0 + (x) * 4)
++#define  DIR_CTRL_DIR3_SHIFT_SHIFT	0
++#define  DIR_CTRL_DIR3_WIDTH_SHIFT	6
++#define  DIR_CTRL_DIR2_SHIFT_SHIFT	10
++#define  DIR_CTRL_DIR2_WIDTH_SHIFT	16
++#define  DIR_CTRL_DIR1_SHIFT_SHIFT	20
++#define  DIR_CTRL_DIR1_WIDTH_SHIFT	26
++
++/*
++ * Page table walker DIR0 with one DOMAIN
++ * 0x180 - 0x1C0 to support max 16 domain
++ */
++#define LA_IOMMU_DIR0_CTRL0		0x180
++#define LA_IOMMU_DIR0_CTRL(x)		(LA_IOMMU_DIR0_CTRL0 + (x) * 4)
++#define  DIR0_CTR_DIR0_SHIFT_SHIFT	0
++#define  DIR0_CTR_DIR0_WIDTH_SHIFT	6
++#define LA_IOMMU_IOV_CTRL		0x100
++#define  IOV_CTRL_PFM_CNT_EN_SHIFT	0
++#define  IOV_CTRL_PREF_EN_SHIFT		8
++#define  IOV_CTRL_CLK_GATE_SHIFT	30
++#define  IOV_CTRL_ENABLE_SHIFT		31
++#define  IOV_CTRL_ENABLE		(1UL << IOV_CTRL_ENABLE_SHIFT)
++
++#define MAX_DOMAIN_ID			16
++#define MAX_ATTACHED_DEV_ID		16
++
++struct loongarch_iommu {
++	struct list_head	list;		/* for loongarch_iommu_list */
++	spinlock_t		domain_lock;	/* Lock for domain alloc and list */
++	void			*domain_map;	/* Bitmap of global domains */
++	struct list_head	dom_list;	/* List of all domain privates */
++
++	spinlock_t		device_lock;
++	void			*device_map;	/* Bitmap of attached device */
++
++	spinlock_t		hw_lock;
++	u16			devid;
++	int			segment;	/* PCI segment */
++	void __iomem		*vaddr;		/* base address of register space */
++	struct pci_dev		*pdev;
++	struct iommu_device	iommu_dev;
++	struct device		*dev;
++};
++
++struct loongarch_iommu_info {
++	struct list_head	list;		/* for dom_info->iommu_devlist */
++	struct loongarch_iommu	*iommu;
++	spinlock_t		devlock;	/* priv dev list lock */
++	struct list_head	dev_list;	/* List of all devices in this domain iommu */
++	unsigned int		dev_cnt;	/* devices assigned to this domain iommu */
++	short			id;
++};
++
++struct loongarch_iommu_domain {
++	struct iommu_domain	domain;
++	spinlock_t		lock;		/* Lock for head */
++	struct list_head	head;
++
++	void			*pgd;
++	int			node;
++};
++
++struct loongarch_dom_info {
++	struct list_head	list;		/* for loongarch_iommu->dom_list */
++	struct loongarch_iommu_domain *domain;
++};
++
++struct loongarch_iommu_dev_info {
++	struct list_head	list;		/* for info->dev_list */
++	struct loongarch_iommu	*iommu;
++	struct loongarch_iommu_info *iommu_info;
++	struct iommu_domain	*domain;
++	struct device		*dev;
++	int			index;		/* index in device table */
++	unsigned short		bdf;
++};
++
++static inline unsigned long *iommu_pte_offset(unsigned long *ptep, unsigned long addr, int level)
++{
++	return ptep + iommu_page_index(addr, level);
++}
++#endif	/* LOONGARCH_IOMMU_H */
+-- 
+2.56.1
+
