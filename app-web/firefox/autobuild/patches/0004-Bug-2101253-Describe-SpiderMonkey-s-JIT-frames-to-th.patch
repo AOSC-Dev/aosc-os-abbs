@@ -1,0 +1,256 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Markus Stange <mstange.moz@gmail.com>
+Date: Fri, 11 Dec 2026 19:33:31 +0000
+Subject: [PATCH 04/12] Bug 2101253 - Describe SpiderMonkey's JIT frames to the
+ framehop-based unwinder. r?#profiler-reviewers
+
+JIT code is not in any module, so framehop unwinds it with its fallback
+rule for code without unwind information. That rule assumes the native
+frame layout of the architecture. SpiderMonkey's JIT frames use the same
+layout on every architecture: fp points to a frame record that holds the
+caller's fp at fp and the return address at fp + 8, and the caller's sp
+is fp + 16.
+
+How the fallback rule differs from that layout:
+
+- x86_64: It doesn't. The fallback reads the caller's rbp at rbp and the
+  return address at rbp + 8, and sets the caller's sp to rbp + 16.
+- aarch64: The fallback reads the same frame record, but marks the
+  caller's sp of fp + 16 as an estimate. Native code usually puts its
+  frame record below its callee-saved registers, so framehop may move
+  this sp up later. In a JIT frame, fp + 16 is exact.
+- riscv64 and loongarch64: Native code sets fp to the caller's sp and
+  saves the caller's fp at fp - 16 and the return address at fp - 8. The
+  fallback reads these two slots, which in a JIT frame hold the frame's
+  own data, and sets the caller's sp to fp instead of fp + 16. The walk
+  then ends or continues with wrong frames.
+- mips64: Native code sets fp to sp after it allocates its frame, and
+  where it saves fp and ra depends on the frame size. So the fallback
+  can't follow frame pointers at all. In the innermost frame it takes the
+  return address from ra, which is only right at the start of a
+  function, and in any other frame the walk ends.
+
+So RefreshInProcessUnwinder adds the JIT code range from
+JS::GetJitCodeRange to the unwinder once the JS engine has reserved it,
+with an .eh_frame that describes SpiderMonkey's frame record: the CFA is
+fp + 16, the caller's fp is at CFA - 16 and the return address at
+CFA - 8. The callee-saved registers are undefined, because JIT code
+doesn't preserve them.
+
+Differential Revision: https://phabricator.services.mozilla.com/D348861
+---
+ tools/profiler/core/InProcessUnwinder.cpp     | 16 +++
+ tools/profiler/core/InProcessUnwinder.h       |  3 +-
+ .../rust-helper/src/jit_unwind_info.rs        | 99 +++++++++++++++++++
+ tools/profiler/rust-helper/src/lib.rs         | 23 +++++
+ 4 files changed, 140 insertions(+), 1 deletion(-)
+ create mode 100644 tools/profiler/rust-helper/src/jit_unwind_info.rs
+
+diff --git a/tools/profiler/core/InProcessUnwinder.cpp b/tools/profiler/core/InProcessUnwinder.cpp
+index 6339ed6aa9b47e6f6d8a796590de82116f786749..b771362b1a7c7e4a43420c9fc6691a3283047755 100644
+--- a/tools/profiler/core/InProcessUnwinder.cpp
++++ b/tools/profiler/core/InProcessUnwinder.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "InProcessUnwinder.h"
+ 
++#include "js/ProfilingFrameIterator.h"
+ #include "mozilla/Atomics.h"
+ 
+ #if defined(MOZ_GECKO_PROFILER_UNWIND) && defined(XP_DARWIN)
+@@ -17,6 +18,8 @@ extern "C" {
+ void* profiler_unwind_create_unwinder();
+ void* profiler_unwind_create_walker(const void* unwinder);
+ void profiler_unwind_destroy_walker(void* walker);
++void profiler_unwind_add_jit_code_range(const void* unwinder, uintptr_t start,
++                                        size_t len);
+ 
+ #  if defined(XP_DARWIN)
+ void profiler_unwind_add_module_macho(const void* unwinder,
+@@ -62,6 +65,8 @@ namespace mozilla::profiler {
+ // and walks can run at any time, even during shutdown.
+ static Atomic<void*> sUnwinder;
+ 
++static Atomic<bool> sHasJitCodeRange;
++
+ #  if defined(XP_DARWIN)
+ static void AddModuleToUnwinder(const struct mach_header* aHeader,
+                                 intptr_t aVmaddrSlide) {
+@@ -101,6 +106,17 @@ bool RefreshInProcessUnwinder() {
+ #  if defined(XP_LINUX) || defined(XP_FREEBSD)
+   profiler_unwind_refresh_modules_elf(unwinder);
+ #  endif
++  if (!sHasJitCodeRange) {
++    const void* start;
++    size_t length;
++    if (JS::GetJitCodeRange(&start, &length)) {
++      // Two threads may add the range at the same time. The second one
++      // replaces the first one's range with the same range.
++      profiler_unwind_add_jit_code_range(
++          unwinder, reinterpret_cast<uintptr_t>(start), length);
++      sHasJitCodeRange = true;
++    }
++  }
+   return true;
+ }
+ 
+diff --git a/tools/profiler/core/InProcessUnwinder.h b/tools/profiler/core/InProcessUnwinder.h
+index 22bfaf1573ab73e00de528fc7ad06d9966de8c52..d1f577e8c1df6c630ebf83a9129a3469cb646423 100644
+--- a/tools/profiler/core/InProcessUnwinder.h
++++ b/tools/profiler/core/InProcessUnwinder.h
+@@ -30,7 +30,8 @@ namespace mozilla::profiler {
+ void EnsureInProcessUnwinder();
+ 
+ // Brings the module list up to date on platforms without load and unload
+-// notifications. Returns false if there is no unwinder.
++// notifications, and adds SpiderMonkey's JIT code range once the JS engine
++// has reserved it. Returns false if there is no unwinder.
+ //
+ // Don't call it while a thread is suspended for sampling, or from inside
+ // dlopen or dlclose: on Linux it takes the dynamic linker's lock and
+diff --git a/tools/profiler/rust-helper/src/jit_unwind_info.rs b/tools/profiler/rust-helper/src/jit_unwind_info.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..39d8c4be2b6b1329cf1d66cfefff71678f750922
+--- /dev/null
++++ b/tools/profiler/rust-helper/src/jit_unwind_info.rs
+@@ -0,0 +1,99 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this file,
++ * You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++//! Unwind info for SpiderMonkey's JIT code, as an `.eh_frame` section.
++//!
++//! SpiderMonkey's frames have a frame record at the frame pointer on every
++//! architecture: the caller's frame pointer is at fp, the return address at
++//! fp + 8, and the caller's sp is fp + 16. As DWARF CFI, this is
++//! `DW_CFA_def_cfa fp, 16; DW_CFA_offset fp, -16; DW_CFA_offset ra, -8`.
++//!
++//! JIT code doesn't preserve the native callee-saved registers. The JIT entry
++//! trampoline saves them, but at offsets that the CFI can't describe, so the
++//! CFI marks them as undefined.
++
++/// DWARF register numbers of the frame pointer, the return address and the
++/// callee-saved registers that framehop tracks.
++#[cfg(target_arch = "aarch64")]
++mod regs {
++    pub const FP: u8 = 29;
++    pub const RA: u8 = 30;
++    pub const CALLEE_SAVED: &[u8] = &[19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
++}
++#[cfg(target_arch = "x86_64")]
++mod regs {
++    pub const FP: u8 = 6;
++    pub const RA: u8 = 16;
++    pub const CALLEE_SAVED: &[u8] = &[];
++}
++#[cfg(target_arch = "riscv64")]
++mod regs {
++    pub const FP: u8 = 8;
++    pub const RA: u8 = 1;
++    pub const CALLEE_SAVED: &[u8] = &[];
++}
++#[cfg(target_arch = "loongarch64")]
++mod regs {
++    pub const FP: u8 = 22;
++    pub const RA: u8 = 1;
++    pub const CALLEE_SAVED: &[u8] = &[];
++}
++#[cfg(target_arch = "mips64")]
++mod regs {
++    pub const FP: u8 = 30;
++    pub const RA: u8 = 31;
++    pub const CALLEE_SAVED: &[u8] = &[];
++}
++
++const DW_CFA_NOP: u8 = 0x00;
++const DW_CFA_UNDEFINED: u8 = 0x07;
++const DW_CFA_DEF_CFA: u8 = 0x0c;
++const DW_CFA_OFFSET: u8 = 0x80;
++const DW_EH_PE_UDATA4: u8 = 0x03;
++const DATA_ALIGNMENT: i8 = -8;
++
++/// Appends an entry with the given contents, preceded by its length and
++/// padded with `DW_CFA_nop` to a multiple of 8 bytes.
++fn push_entry(out: &mut Vec<u8>, contents: &[u8]) {
++    let padded_len = (4 + contents.len()).next_multiple_of(8) - 4;
++    out.extend_from_slice(&(padded_len as u32).to_le_bytes());
++    out.extend_from_slice(contents);
++    out.resize(out.len() + padded_len - contents.len(), DW_CFA_NOP);
++}
++
++/// Returns an `.eh_frame` with one FDE that covers `len` bytes from offset 0.
++/// All register numbers and offsets are below 64, so each LEB128 value is
++/// one byte.
++pub fn spidermonkey_jit_eh_frame(len: u32) -> Vec<u8> {
++    let mut cie = Vec::new();
++    cie.extend_from_slice(&0u32.to_le_bytes()); // CIE id
++    cie.push(1); // version
++    cie.extend_from_slice(b"zR\0"); // augmentation
++    cie.push(1); // code alignment factor
++    cie.push((DATA_ALIGNMENT as u8) & 0x7f); // data alignment factor, SLEB128
++    cie.push(regs::RA); // return address register
++    cie.push(1); // augmentation data length
++    cie.push(DW_EH_PE_UDATA4); // FDE pointer encoding
++    cie.extend_from_slice(&[DW_CFA_DEF_CFA, regs::FP, 16]);
++    cie.extend_from_slice(&[DW_CFA_OFFSET | regs::FP, (-16 / DATA_ALIGNMENT) as u8]);
++    cie.extend_from_slice(&[DW_CFA_OFFSET | regs::RA, (-8 / DATA_ALIGNMENT) as u8]);
++    for &reg in regs::CALLEE_SAVED {
++        cie.extend_from_slice(&[DW_CFA_UNDEFINED, reg]);
++    }
++
++    let mut eh_frame = Vec::new();
++    push_entry(&mut eh_frame, &cie);
++
++    let fde_start = eh_frame.len();
++    let mut fde = Vec::new();
++    // The offset from this field to the start of the CIE.
++    fde.extend_from_slice(&((fde_start + 4) as u32).to_le_bytes());
++    fde.extend_from_slice(&0u32.to_le_bytes()); // initial location
++    fde.extend_from_slice(&len.to_le_bytes()); // address range
++    fde.push(0); // augmentation data length
++    push_entry(&mut eh_frame, &fde);
++
++    eh_frame.extend_from_slice(&0u32.to_le_bytes()); // terminator
++    eh_frame
++}
+diff --git a/tools/profiler/rust-helper/src/lib.rs b/tools/profiler/rust-helper/src/lib.rs
+index e113b944a825ebd5451ecfad33c4429f93660b83..7794bdd7c52f597b791fb4614161adbee603783a 100644
+--- a/tools/profiler/rust-helper/src/lib.rs
++++ b/tools/profiler/rust-helper/src/lib.rs
+@@ -7,6 +7,9 @@ mod compact_symbol_table;
+ #[cfg(feature = "parse_elf")]
+ mod elf;
+ 
++#[cfg(feature = "unwind")]
++mod jit_unwind_info;
++
+ #[cfg(feature = "parse_elf")]
+ use memmap2::MmapOptions;
+ #[cfg(feature = "parse_elf")]
+@@ -46,6 +49,26 @@ pub unsafe extern "C" fn profiler_unwind_destroy_walker(walker: *mut InProcessWa
+     let _ = unsafe { Box::from_raw(walker) };
+ }
+ 
++/// Adds SpiderMonkey's JIT code range, `start..start + len`, with unwind info
++/// that describes SpiderMonkey's frame layout.
++#[cfg(feature = "unwind")]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn profiler_unwind_add_jit_code_range(
++    unwinder: &InProcessUnwinder,
++    start: usize,
++    len: usize,
++) {
++    let Ok(len) = u32::try_from(len) else {
++        return;
++    };
++    let start = start as u64;
++    let _ = unwinder.add_code_range_with_eh_frame(
++        "SpiderMonkey JIT".to_string(),
++        start..start + u64::from(len),
++        jit_unwind_info::spidermonkey_jit_eh_frame(len),
++    );
++}
++
+ #[cfg(all(feature = "unwind", target_os = "macos"))]
+ #[unsafe(no_mangle)]
+ pub unsafe extern "C" fn profiler_unwind_add_module_macho(

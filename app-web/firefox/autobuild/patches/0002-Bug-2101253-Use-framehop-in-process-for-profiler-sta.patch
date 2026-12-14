@@ -1,0 +1,834 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Markus Stange <mstange.moz@gmail.com>
+Date: Fri, 11 Dec 2026 19:33:32 +0000
+Subject: [PATCH 02/12] Bug 2101253 - Use framehop-in-process for profiler
+ stack walking on macOS. r?#profiler-reviewers
+
+This wraps the framehop-in-process crate in InProcessUnwinder.h. The new
+MOZ_GECKO_PROFILER_UNWIND config variable selects the platforms that use
+it. For now, these are macOS on aarch64 and x86_64. Both the sampler
+thread and profiler_capture_backtrace_into use it instead of following
+frame pointers.
+
+The unwinder is created when the profiler first starts with the
+StackWalk feature, before the profiler mutex is taken, and is never
+destroyed. dyld notifies it about loaded and unloaded images.
+
+framehop-in-process synchronizes itself. A change to the module list
+publishes a new copy of the list, and each walk uses the copy that was
+current when its walker was made. Walks don't allocate, free or take
+locks, and each walker has its own cache, from a pool that shares one
+set of cached unwind rules. So several threads can capture backtraces at
+the same time, also while the sampler thread samples another thread, and
+a backtrace can be captured on a thread that is in the middle of a dyld
+callback, for example by the native allocations feature.
+
+The sampler thread makes its walker before it suspends a thread, and
+destroys it after resuming the thread, because making and destroying a
+walker may allocate and free. When an image is unloaded, framehop-in-
+process waits until the walkers that may still read the image are
+destroyed.
+
+Differential Revision: https://phabricator.services.mozilla.com/D348859
+---
+ toolkit/library/rust/gkrust-features.mozbuild |   3 +
+ toolkit/library/rust/shared/Cargo.toml        |   1 +
+ toolkit/moz.configure                         |  12 ++
+ tools/profiler/core/InProcessUnwinder.cpp     | 159 ++++++++++++++++++
+ tools/profiler/core/InProcessUnwinder.h       |  84 +++++++++
+ tools/profiler/core/platform.cpp              | 100 ++++++++++-
+ tools/profiler/moz.build                      |   1 +
+ tools/profiler/rust-helper/src/lib.rs         | 130 ++++++++++++++
+ tools/profiler/tests/gtest/GeckoProfiler.cpp  |  59 +++++++
+ 9 files changed, 540 insertions(+), 9 deletions(-)
+ create mode 100644 tools/profiler/core/InProcessUnwinder.cpp
+ create mode 100644 tools/profiler/core/InProcessUnwinder.h
+
+diff --git a/toolkit/library/rust/gkrust-features.mozbuild b/toolkit/library/rust/gkrust-features.mozbuild
+index 38b77c50918c532793020e236abcf13592995a6c..0de04085d677035e8241a0c724814eeeadb291b8 100644
+--- a/toolkit/library/rust/gkrust-features.mozbuild
++++ b/toolkit/library/rust/gkrust-features.mozbuild
+@@ -48,6 +48,9 @@ if CONFIG["MOZ_PLACES"]:
+ if CONFIG["MOZ_GECKO_PROFILER_PARSE_ELF"]:
+     gkrust_features += ["gecko_profiler_parse_elf"]
+ 
++if CONFIG["MOZ_GECKO_PROFILER_UNWIND"]:
++    gkrust_features += ["gecko_profiler_unwind"]
++
+ if CONFIG["MOZ_BITS_DOWNLOAD"]:
+     gkrust_features += ["bitsdownload"]
+ 
+diff --git a/toolkit/library/rust/shared/Cargo.toml b/toolkit/library/rust/shared/Cargo.toml
+index 457dd476d104ff92bd9ad05ded3c2f9d3c0ce0e5..61dcb572dc20b620035e319f8dd8c22a27b48155 100644
+--- a/toolkit/library/rust/shared/Cargo.toml
++++ b/toolkit/library/rust/shared/Cargo.toml
+@@ -163,6 +163,7 @@ simd-accel = ["encoding_glue/simd-accel", "jsrust_shared/simd-accel"]
+ moz_places = ["bookmark_sync"]
+ spidermonkey_rust = []
+ gecko_profiler_parse_elf = ["profiler_helper/parse_elf"]
++gecko_profiler_unwind = ["profiler_helper/unwind"]
+ libfuzzer = ["authrs_bridge/fuzzing"]
+ webrtc = ["mdns_service"]
+ glean_disable_upload = ["fog_control/disable_upload"]
+diff --git a/toolkit/moz.configure b/toolkit/moz.configure
+index 39c9d9fc629b2965e803dc4b0f71555793565722..f3df4372204ec94b461799636d784be4de279951 100644
+--- a/toolkit/moz.configure
++++ b/toolkit/moz.configure
+@@ -315,6 +315,18 @@ def gecko_profiler_parse_elf(target):
+ 
+ set_config("MOZ_GECKO_PROFILER_PARSE_ELF", gecko_profiler_parse_elf)
+ 
++
++# Whether the Gecko profiler should use a Rust library to do stack unwinding.
++@depends(target)
++def gecko_profiler_unwind(target):
++    if target.os == "OSX" and target.cpu in ("aarch64", "x86_64"):
++        return True
++
++
++set_config("MOZ_GECKO_PROFILER_UNWIND", gecko_profiler_unwind)
++set_define("MOZ_GECKO_PROFILER_UNWIND", gecko_profiler_unwind)
++
++
+ # enable this by default if the profiler is enabled
+ # Note: also requires jemalloc
+ set_config("MOZ_PROFILER_MEMORY", True)
+diff --git a/tools/profiler/core/InProcessUnwinder.cpp b/tools/profiler/core/InProcessUnwinder.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..2399ce50e432932275eb7fc0fd3d7059f231fe0c
+--- /dev/null
++++ b/tools/profiler/core/InProcessUnwinder.cpp
+@@ -0,0 +1,159 @@
++/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
++/* vim:set ts=2 sw=2 sts=2 et cindent: */
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#include "InProcessUnwinder.h"
++
++#include "mozilla/Atomics.h"
++
++#if defined(MOZ_GECKO_PROFILER_UNWIND) && defined(XP_DARWIN)
++#  include <mach-o/dyld.h>
++#endif
++
++#ifdef MOZ_GECKO_PROFILER_UNWIND
++extern "C" {
++void* profiler_unwind_create_unwinder();
++void* profiler_unwind_create_walker(const void* unwinder);
++void profiler_unwind_destroy_walker(void* walker);
++
++#  if defined(XP_DARWIN)
++void profiler_unwind_add_module_macho(const void* unwinder,
++                                      const void* base_ptr);
++void profiler_unwind_remove_module_macho(const void* unwinder,
++                                         const void* base_ptr);
++#  endif
++
++// `walker` is a walker from profiler_unwind_create_walker, or null to walk
++// with a walker that is made for this walk.
++#  if defined(__aarch64__)
++void profiler_unwind_walk_stack_aarch64(
++    const void* unwinder, void* walker, uint64_t pc, uint64_t lr, uint64_t fp,
++    const uint64_t* const sp, const uint64_t* const stack_base,
++    uintptr_t* output_pc_buf, uintptr_t* output_sp_buf, size_t output_buf_len,
++    size_t* output_count);
++#  elif defined(__x86_64__)
++void profiler_unwind_walk_stack_x86_64(
++    const void* unwinder, void* walker, uint64_t ip, uint64_t bp,
++    const uint64_t* const sp, const uint64_t* const stack_base,
++    uintptr_t* output_pc_buf, uintptr_t* output_sp_buf, size_t output_buf_len,
++    size_t* output_count);
++#  endif
++}
++#endif
++
++namespace mozilla::profiler {
++
++#ifdef MOZ_GECKO_PROFILER_UNWIND
++
++// A framehop_in_process::Unwinder. Set once, and never freed: dyld callbacks
++// and walks can run at any time, even during shutdown.
++static Atomic<void*> sUnwinder;
++
++#  if defined(XP_DARWIN)
++static void AddModuleToUnwinder(const struct mach_header* aHeader,
++                                intptr_t aVmaddrSlide) {
++  profiler_unwind_add_module_macho(sUnwinder, aHeader);
++}
++
++static void RemoveModuleFromUnwinder(const struct mach_header* aHeader,
++                                     intptr_t aVmaddrSlide) {
++  profiler_unwind_remove_module_macho(sUnwinder, aHeader);
++}
++#  endif
++
++static bool CreateInProcessUnwinder() {
++  sUnwinder = profiler_unwind_create_unwinder();
++#  if defined(XP_DARWIN)
++  // dyld calls the add callback for each loaded image right away, on this
++  // thread, and then on each thread that loads or unloads an image.
++  _dyld_register_func_for_add_image(AddModuleToUnwinder);
++  _dyld_register_func_for_remove_image(RemoveModuleFromUnwinder);
++#  endif
++  return true;
++}
++
++void EnsureInProcessUnwinder() {
++  static const bool sCreated = CreateInProcessUnwinder();
++  (void)sCreated;
++}
++
++bool RefreshInProcessUnwinder() {
++  // dyld keeps the module list up to date.
++  return sUnwinder != nullptr;
++}
++
++/* static */ Maybe<UnwinderWalker> UnwinderWalker::ForCurrentThread() {
++  if (!sUnwinder) {
++    return Nothing();
++  }
++  return Some(UnwinderWalker(nullptr));
++}
++
++/* static */ Maybe<UnwinderWalker> UnwinderWalker::ForSuspendedThread() {
++  void* unwinder = sUnwinder;
++  if (!unwinder) {
++    return Nothing();
++  }
++  return Some(UnwinderWalker(profiler_unwind_create_walker(unwinder)));
++}
++
++UnwinderWalker::UnwinderWalker(UnwinderWalker&& aOther)
++    : mWalker(aOther.mWalker) {
++  aOther.mWalker = nullptr;
++}
++
++UnwinderWalker::~UnwinderWalker() {
++  if (mWalker) {
++    profiler_unwind_destroy_walker(mWalker);
++  }
++}
++
++#  if defined(__aarch64__)
++// RUNS IN NO-MALLOC CONTEXT
++void UnwinderWalker::WalkStackAarch64(/*OUT*/ uintptr_t* aFramePCs,
++                                      /*OUT*/ uintptr_t* aFrameSPs,
++                                      /*OUT*/ size_t* aFramesUsed,
++                                      size_t aFramesAvail, size_t aPC,
++                                      size_t aLR, size_t aFP,
++                                      const uint64_t* aSP,
++                                      const uint64_t* aStackBase) {
++  profiler_unwind_walk_stack_aarch64(sUnwinder, mWalker, aPC, aLR, aFP, aSP,
++                                     aStackBase, aFramePCs, aFrameSPs,
++                                     aFramesAvail, aFramesUsed);
++}
++#  elif defined(__x86_64__)
++// RUNS IN NO-MALLOC CONTEXT
++void UnwinderWalker::WalkStackX86_64(/*OUT*/ uintptr_t* aFramePCs,
++                                     /*OUT*/ uintptr_t* aFrameSPs,
++                                     /*OUT*/ size_t* aFramesUsed,
++                                     size_t aFramesAvail, size_t aIP,
++                                     size_t aBP, const uint64_t* aSP,
++                                     const uint64_t* aStackBase) {
++  profiler_unwind_walk_stack_x86_64(sUnwinder, mWalker, aIP, aBP, aSP,
++                                    aStackBase, aFramePCs, aFrameSPs,
++                                    aFramesAvail, aFramesUsed);
++}
++#  endif
++
++#else  // MOZ_GECKO_PROFILER_UNWIND
++
++void EnsureInProcessUnwinder() {}
++
++bool RefreshInProcessUnwinder() { return false; }
++
++/* static */ Maybe<UnwinderWalker> UnwinderWalker::ForCurrentThread() {
++  return Nothing();
++}
++
++/* static */ Maybe<UnwinderWalker> UnwinderWalker::ForSuspendedThread() {
++  return Nothing();
++}
++
++UnwinderWalker::UnwinderWalker(UnwinderWalker&& aOther)
++    : mWalker(aOther.mWalker) {}
++
++#endif  // MOZ_GECKO_PROFILER_UNWIND
++
++}  // namespace mozilla::profiler
+diff --git a/tools/profiler/core/InProcessUnwinder.h b/tools/profiler/core/InProcessUnwinder.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f7685c18105f2e48146da2f4def9c2e8ed5187d
+--- /dev/null
++++ b/tools/profiler/core/InProcessUnwinder.h
+@@ -0,0 +1,84 @@
++/* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
++/* vim:set ts=2 sw=2 sts=2 et cindent: */
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
++
++#ifndef INPROCESSUNWINDER_H
++#define INPROCESSUNWINDER_H
++
++#include <stdint.h>
++#include <cstddef>
++
++#include "mozilla/Attributes.h"
++#include "mozilla/Maybe.h"
++
++// The framehop-based unwinder is a process-wide singleton. It is created when
++// the profiler first starts with the StackWalk feature, and stays until the
++// process exits.
++//
++// Any thread can walk a stack or change the module list at any time. A walk
++// uses the module list as it was when its UnwinderWalker was created, and
++// doesn't allocate, free or take locks. So several threads can walk at the
++// same time, and a walk can run while the walked thread is suspended,
++// whatever locks it holds.
++
++namespace mozilla::profiler {
++
++// Creates the unwinder if it doesn't exist yet. Don't hold any profiler mutex:
++// on macOS, this registers dyld callbacks, which run under dyld's lock.
++void EnsureInProcessUnwinder();
++
++// Brings the unwinder up to date for a sampling pass. Don't call it while a
++// thread is suspended for sampling. Returns false if there is no unwinder.
++bool RefreshInProcessUnwinder();
++
++// Walks stacks with the unwinder.
++class MOZ_STACK_CLASS UnwinderWalker final {
++ public:
++  // For walks of the current thread's stack. Each walk uses the module list
++  // as it is when the walk starts. Returns Nothing if there is no unwinder.
++  static Maybe<UnwinderWalker> ForCurrentThread();
++
++  // For walks of a thread that the caller suspends. This uses the module list
++  // as it is now until it is destroyed. Create it before suspending the
++  // thread, because it may allocate, and destroy it after resuming the
++  // thread, because it may free. On macOS, a thread that unloads a library
++  // waits until it is destroyed. Returns Nothing if there is no unwinder.
++  static Maybe<UnwinderWalker> ForSuspendedThread();
++
++  UnwinderWalker(UnwinderWalker&& aOther);
++  UnwinderWalker& operator=(UnwinderWalker&& aOther) = delete;
++  UnwinderWalker(const UnwinderWalker& aOther) = delete;
++  UnwinderWalker& operator=(const UnwinderWalker& aOther) = delete;
++#ifdef MOZ_GECKO_PROFILER_UNWIND
++  ~UnwinderWalker();
++#else
++  ~UnwinderWalker() = default;
++#endif
++
++  // RUNS IN NO-MALLOC CONTEXT
++#if defined(__aarch64__)
++  void WalkStackAarch64(/*OUT*/ uintptr_t* aFramePCs,
++                        /*OUT*/ uintptr_t* aFrameSPs,
++                        /*OUT*/ size_t* aFramesUsed, size_t aFramesAvail,
++                        size_t aPC, size_t aLR, size_t aFP, const uint64_t* aSP,
++                        const uint64_t* aStackBase);
++#elif defined(__x86_64__)
++  void WalkStackX86_64(/*OUT*/ uintptr_t* aFramePCs,
++                       /*OUT*/ uintptr_t* aFrameSPs,
++                       /*OUT*/ size_t* aFramesUsed, size_t aFramesAvail,
++                       size_t aIP, size_t aBP, const uint64_t* aSP,
++                       const uint64_t* aStackBase);
++#endif
++
++ private:
++  explicit UnwinderWalker(void* aWalker) : mWalker(aWalker) {}
++
++  // A framehop_in_process::Walker, or null if each walk makes its own.
++  void* mWalker;
++};
++
++}  // namespace mozilla::profiler
++
++#endif
+diff --git a/tools/profiler/core/platform.cpp b/tools/profiler/core/platform.cpp
+index 6112aac0bd2188739f40313b4a2b4d1b66792caf..f1f6c8361c3e8e671870fb901fc991e7582de937 100644
+--- a/tools/profiler/core/platform.cpp
++++ b/tools/profiler/core/platform.cpp
+@@ -28,6 +28,7 @@
+ 
+ #include "GeckoProfiler.h"
+ #include "GeckoProfilerReporter.h"
++#include "InProcessUnwinder.h"
+ #include "PageInformation.h"
+ #include "PowerCounters.h"
+ #include "ProfileBuffer.h"
+@@ -182,6 +183,10 @@ BOOL WINAPI GetThreadInformation(
+ 
+ #endif
+ 
++#ifdef MOZ_GECKO_PROFILER_UNWIND
++#  define HAVE_NATIVE_UNWIND
++#endif
++
+ // Win32 builds always have frame pointers, so FramePointerStackWalk() always
+ // works.
+ #if defined(GP_PLAT_x86_windows)
+@@ -1794,6 +1799,14 @@ class ActivePS {
+ 
+   PS_GET_AND_SET(bool, IsPaused)
+ 
++  // Brings the framehop-based unwinder up to date for a sampling pass, and
++  // returns whether the pass walks native stacks with it. This runs on the
++  // sampler thread, before any thread is suspended.
++  static bool PrepareUnwinderForSampling(PSLockRef lock) {
++    MOZ_ASSERT(sInstance);
++    return FeatureStackWalk(lock) && profiler::RefreshInProcessUnwinder();
++  }
++
+   // True if sampling is paused (though generic `SetIsPaused()` or specific
+   // `SetIsSamplingPaused()`).
+   static bool IsSamplingPaused(PSLockRef lock) {
+@@ -2740,6 +2753,36 @@ static void DoFramePointerBacktrace(
+ }
+ #endif
+ 
++#if defined(MOZ_GECKO_PROFILER_UNWIND)
++static void DoProfilerUnwind(
++    profiler::UnwinderWalker& aUnwinder,
++    const ThreadRegistration::UnlockedReaderAndAtomicRWOnThread& aThreadData,
++    const Registers& aRegs, NativeStack& aNativeStack) {
++  uintptr_t start = reinterpret_cast<uintptr_t>(aRegs.mSP);
++  uintptr_t end = reinterpret_cast<uintptr_t>(aThreadData.StackTop());
++  uintptr_t ws = sizeof(void*);
++  start &= ~(ws - 1);
++  end &= ~(ws - 1);
++#  if defined(__aarch64__)
++  aUnwinder.WalkStackAarch64(
++      reinterpret_cast<uintptr_t*>(aNativeStack.mPCs),
++      reinterpret_cast<uintptr_t*>(aNativeStack.mSPs), &aNativeStack.mCount,
++      MAX_NATIVE_FRAMES, reinterpret_cast<size_t>(aRegs.mPC),
++      reinterpret_cast<size_t>(aRegs.mLR), reinterpret_cast<size_t>(aRegs.mFP),
++      reinterpret_cast<uint64_t*>(start), reinterpret_cast<uint64_t*>(end));
++#  elif defined(__x86_64__)
++  aUnwinder.WalkStackX86_64(
++      reinterpret_cast<uintptr_t*>(aNativeStack.mPCs),
++      reinterpret_cast<uintptr_t*>(aNativeStack.mSPs), &aNativeStack.mCount,
++      MAX_NATIVE_FRAMES, reinterpret_cast<size_t>(aRegs.mPC),
++      reinterpret_cast<size_t>(aRegs.mFP), reinterpret_cast<uint64_t*>(start),
++      reinterpret_cast<uint64_t*>(end));
++#  else
++#    error "MOZ_GECKO_PROFILER_UNWIND enabled on unsupported architecture"
++#  endif
++}
++#endif
++
+ #if defined(USE_MOZ_STACK_WALK)
+ static void DoMozStackWalkBacktrace(
+     const ThreadRegistration::UnlockedReaderAndAtomicRWOnThread& aThreadData,
+@@ -2999,13 +3042,19 @@ static void DoLULBacktrace(
+ #ifdef HAVE_NATIVE_UNWIND
+ static void DoNativeBacktrace(
+     const ThreadRegistration::UnlockedReaderAndAtomicRWOnThread& aThreadData,
+-    const Registers& aRegs, NativeStack& aNativeStack,
+-    StackWalkControl* aStackWalkControlIfSupported) {
++    Maybe<profiler::UnwinderWalker>& aUnwinder, const Registers& aRegs,
++    NativeStack& aNativeStack, StackWalkControl* aStackWalkControlIfSupported) {
+   // This method determines which stackwalker is used for periodic and
+   // synchronous samples. (Backtrace samples are treated differently, see
+   // profiler_suspend_and_sample_thread() for details). The only part of the
+   // ordering that matters is that LUL must precede FRAME_POINTER, because on
+   // Linux they can both be present.
++#  if defined(MOZ_GECKO_PROFILER_UNWIND)
++  if (aUnwinder) {
++    DoProfilerUnwind(*aUnwinder, aThreadData, aRegs, aNativeStack);
++    return;
++  }
++#  endif
+ #  if defined(USE_LUL_STACKWALK)
+   DoLULBacktrace(aThreadData, aRegs, aNativeStack,
+                  aStackWalkControlIfSupported);
+@@ -3100,6 +3149,7 @@ static inline bool DoSharedSample(
+     const ThreadRegistration::UnlockedReaderAndAtomicRWOnThread& aThreadData,
+     JsFrame* aJsFrames, const Registers& aRegs, uint64_t aSamplePos,
+     uint64_t aBufferRangeStart, ProfileBuffer& aBuffer,
++    Maybe<profiler::UnwinderWalker>& aUnwinder,
+     StackCaptureOptions aCaptureOptions = StackCaptureOptions::Full) {
+   // WARNING: this function runs within the profiler's "critical section".
+ 
+@@ -3125,7 +3175,7 @@ static inline bool DoSharedSample(
+   NativeStack nativeStack{.mCount = 0};
+ #if defined(HAVE_NATIVE_UNWIND)
+   if (captureNative) {
+-    DoNativeBacktrace(aThreadData, aRegs, nativeStack,
++    DoNativeBacktrace(aThreadData, aUnwinder, aRegs, nativeStack,
+                       stackWalkControlIfSupported);
+ 
+     MergeStacks(aIsSynchronous, aThreadData, nativeStack, collector, aJsFrames,
+@@ -3150,6 +3200,7 @@ static void DoSyncSample(
+     uint32_t aFeatures,
+     const ThreadRegistration::UnlockedReaderAndAtomicRWOnThread& aThreadData,
+     const TimeStamp& aNow, const Registers& aRegs, ProfileBuffer& aBuffer,
++    Maybe<profiler::UnwinderWalker>& aUnwinder,
+     StackCaptureOptions aCaptureOptions) {
+   // WARNING: this function runs within the profiler's "critical section".
+ 
+@@ -3168,7 +3219,7 @@ static void DoSyncSample(
+     // No JSContext, there is no JS frame buffer (and no need for it).
+     DoSharedSample(/* aIsSynchronous = */ true, aFeatures, aThreadData,
+                    /* aJsFrames = */ nullptr, aRegs, samplePos,
+-                   bufferRangeStart, aBuffer, aCaptureOptions);
++                   bufferRangeStart, aBuffer, aUnwinder, aCaptureOptions);
+   } else {
+     // JSContext is present, we need to lock the thread data to access the JS
+     // frame buffer.
+@@ -3178,7 +3229,7 @@ static void DoSyncSample(
+           [&](const ThreadRegistration::LockedRWOnThread& aLockedThreadData) {
+             DoSharedSample(/* aIsSynchronous = */ true, aFeatures, aThreadData,
+                            aLockedThreadData.GetJsFrameBuffer(), aRegs,
+-                           samplePos, bufferRangeStart, aBuffer,
++                           samplePos, bufferRangeStart, aBuffer, aUnwinder,
+                            aCaptureOptions);
+           });
+     });
+@@ -3193,7 +3244,7 @@ static inline bool DoPeriodicSample(
+     PSLockRef aLock,
+     const ThreadRegistration::UnlockedReaderAndAtomicRWOnThread& aThreadData,
+     const Registers& aRegs, uint64_t aSamplePos, uint64_t aBufferRangeStart,
+-    ProfileBuffer& aBuffer) {
++    ProfileBuffer& aBuffer, Maybe<profiler::UnwinderWalker>& aUnwinder) {
+   // WARNING: this function runs within the profiler's "critical section".
+ 
+   MOZ_RELEASE_ASSERT(ActivePS::Exists(aLock));
+@@ -3201,7 +3252,7 @@ static inline bool DoPeriodicSample(
+   JsFrameBuffer& jsFrames = CorePS::JsFrames(aLock);
+   return DoSharedSample(/* aIsSynchronous = */ false, ActivePS::Features(aLock),
+                         aThreadData, jsFrames, aRegs, aSamplePos,
+-                        aBufferRangeStart, aBuffer);
++                        aBufferRangeStart, aBuffer, aUnwinder);
+ }
+ 
+ #undef UNWINDING_REGS_HAVE_ECX_EDX
+@@ -4990,6 +5041,8 @@ void SamplerThread::Run() {
+           // (bug 2033816).
+           samplingState = SamplingState::SamplingCompleted;
+ 
++          const bool useUnwinder = ActivePS::PrepareUnwinderForSampling(lock);
++
+           // Prevent threads from ending (or starting) and allow access to all
+           // OffThreadRef's.
+           ThreadRegistry::LockedRegistry lockedRegistry;
+@@ -5089,6 +5142,11 @@ void SamplerThread::Run() {
+             if (threadStackSampling) {
+               ThreadRegistry::OffThreadRef::RWFromAnyThreadWithLock
+                   lockedThreadData = offThreadRef.GetLockedRWFromAnyThread();
++              // This may allocate and free, so create it before suspending
++              // the thread, and destroy it after resuming the thread.
++              Maybe<profiler::UnwinderWalker> unwinder =
++                  useUnwinder ? profiler::UnwinderWalker::ForSuspendedThread()
++                              : Nothing();
+               // Suspend the thread and collect its stack data in the local
+               // buffer.
+               mSampler.SuspendAndSampleAndResumeThread(
+@@ -5097,7 +5155,7 @@ void SamplerThread::Run() {
+                     profiledThreadData->LastSampleHasJitReturnAddrs() =
+                         DoPeriodicSample(lock, lockedThreadData.DataCRef(),
+                                          aRegs, samplePos, bufferRangeStart,
+-                                         localProfileBuffer);
++                                         localProfileBuffer, unwinder);
+ 
+                     // For "eventDelay", we want the input delay - but if
+                     // there are no events in the input queue (or even if there
+@@ -5287,6 +5345,7 @@ void SamplerThread::Run() {
+                         Some(currentEventDelay.ToMilliseconds() +
+                              currentEventRunning.ToMilliseconds());
+                   });
++              unwinder.reset();
+ 
+               if (threadCPUUtilization) {
+                 // Suspending the thread for sampling could have added some
+@@ -6466,6 +6525,10 @@ void profiler_init(void* aStackTop) {
+                           filters.length(), activeTabID, duration);
+   }
+ 
++  if (profiler_feature_active(ProfilerFeature::StackWalk)) {
++    profiler::EnsureInProcessUnwinder();
++  }
++
+   PollJSSamplingForCurrentThread();
+ 
+   // The GeckoMain thread registration happened too early to record a marker,
+@@ -7215,6 +7278,12 @@ RefPtr<GenericPromise> profiler_start(PowerOfTwo32 aCapacity, double aInterval,
+ 
+   ProfilerParent::ProfilerWillStopIfStarted();
+ 
++  // Create the unwinder before locking the profiler mutex. See
++  // EnsureInProcessUnwinder.
++  if (ProfilerFeature::HasStackWalk(aFeatures)) {
++    profiler::EnsureInProcessUnwinder();
++  }
++
+   SamplerThread* samplerThread = nullptr;
+   {
+     PSAutoLock lock;
+@@ -7260,6 +7329,12 @@ void profiler_ensure_started(PowerOfTwo32 aCapacity, double aInterval,
+ 
+   ProfilerParent::ProfilerWillStopIfStarted();
+ 
++  // Create the unwinder before locking the profiler mutex. See
++  // EnsureInProcessUnwinder.
++  if (ProfilerFeature::HasStackWalk(aFeatures)) {
++    profiler::EnsureInProcessUnwinder();
++  }
++
+   bool startedProfiler = false;
+   SamplerThread* samplerThread = nullptr;
+   {
+@@ -8279,6 +8354,12 @@ bool profiler_capture_backtrace_into(ProfileChunkedBuffer& aChunkedBuffer,
+         }
+ 
+         ProfileBuffer profileBuffer(aChunkedBuffer);
++        // Several threads can capture backtraces at the same time, also while
++        // the sampler thread samples.
++        Maybe<profiler::UnwinderWalker> unwinder =
++            ProfilerFeature::HasStackWalk(*maybeFeatures)
++                ? profiler::UnwinderWalker::ForCurrentThread()
++                : Nothing();
+ 
+         Registers regs;
+ #if defined(HAVE_NATIVE_UNWIND)
+@@ -8289,7 +8370,8 @@ bool profiler_capture_backtrace_into(ProfileChunkedBuffer& aChunkedBuffer,
+ 
+         DoSyncSample(*maybeFeatures,
+                      aOnThreadRef.UnlockedReaderAndAtomicRWOnThreadCRef(),
+-                     TimeStamp::Now(), regs, profileBuffer, aCaptureOptions);
++                     TimeStamp::Now(), regs, profileBuffer, unwinder,
++                     aCaptureOptions);
+ 
+         return true;
+       },
+diff --git a/tools/profiler/moz.build b/tools/profiler/moz.build
+index 82466320fe5f33652bdaaad85cb25533dd30cf7a..dd289eb67f86228ce89beba8c90ce4308cdf6f0f 100644
+--- a/tools/profiler/moz.build
++++ b/tools/profiler/moz.build
+@@ -217,6 +217,7 @@ TESTING_JS_MODULES += ["tests/ProfilerTestUtils.sys.mjs"]
+ 
+ UNIFIED_SOURCES += [
+     "core/ChromeProfilerCounter.cpp",
++    "core/InProcessUnwinder.cpp",
+     "core/MicroGeckoProfiler.cpp",
+     "core/ProfileAdditionalInformation.cpp",
+     "core/ProfilerBindings.cpp",
+diff --git a/tools/profiler/rust-helper/src/lib.rs b/tools/profiler/rust-helper/src/lib.rs
+index 6ae9d2a81dad612c72344cb396c25c102172d264..d8a269cbc342ab89ef64a76a31748c5c170a061b 100644
+--- a/tools/profiler/rust-helper/src/lib.rs
++++ b/tools/profiler/rust-helper/src/lib.rs
+@@ -14,11 +14,141 @@ use std::fs::File;
+ 
+ use compact_symbol_table::CompactSymbolTable;
+ use rustc_demangle::try_demangle;
++#[cfg(all(feature = "unwind", target_os = "macos"))]
++use std::ffi::c_void;
+ use std::ffi::CStr;
+ use std::mem;
+ use std::os::raw::c_char;
+ use std::ptr;
+ 
++#[cfg(feature = "unwind")]
++pub use framehop_in_process::{Unwinder as InProcessUnwinder, Walker as InProcessWalker};
++
++/// Creates the unwinder. It is never destroyed, so walkers can borrow it for
++/// `'static`.
++#[cfg(feature = "unwind")]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn profiler_unwind_create_unwinder() -> *const InProcessUnwinder {
++    Box::into_raw(Box::new(InProcessUnwinder::new()))
++}
++
++#[cfg(feature = "unwind")]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn profiler_unwind_create_walker(
++    unwinder: &'static InProcessUnwinder,
++) -> *mut InProcessWalker<'static> {
++    Box::into_raw(Box::new(unwinder.walker()))
++}
++
++#[cfg(feature = "unwind")]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn profiler_unwind_destroy_walker(walker: *mut InProcessWalker<'static>) {
++    let _ = unsafe { Box::from_raw(walker) };
++}
++
++#[cfg(all(feature = "unwind", target_os = "macos"))]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn profiler_unwind_add_module_macho(
++    unwinder: &InProcessUnwinder,
++    base_ptr: *const c_void,
++) {
++    let _ = unsafe { unwinder.add_module_macho(base_ptr) };
++}
++
++#[cfg(all(feature = "unwind", target_os = "macos"))]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn profiler_unwind_remove_module_macho(
++    unwinder: &InProcessUnwinder,
++    base_ptr: *const c_void,
++) {
++    unsafe { unwinder.remove_module_macho(base_ptr) };
++}
++
++/// Walks with `walker`, or with a walker that is made for this walk if
++/// `walker` is null.
++#[cfg(feature = "unwind")]
++unsafe fn walk(
++    unwinder: &'static InProcessUnwinder,
++    walker: *mut InProcessWalker<'static>,
++    regs: &framehop_in_process::Regs,
++    sp: *const u64,
++    stack_base: *const u64,
++    output_pc_buf: *mut usize,
++    output_sp_buf: *mut usize,
++    output_buf_len: usize,
++) -> usize {
++    let stack = sp as *const usize..stack_base as *const usize;
++    let pcs = unsafe { std::slice::from_raw_parts_mut(output_pc_buf, output_buf_len) };
++    let sps = unsafe { std::slice::from_raw_parts_mut(output_sp_buf, output_buf_len) };
++    match unsafe { walker.as_mut() } {
++        Some(walker) => unsafe { walker.walk_stack_and_collect(regs, stack, pcs, sps) },
++        None => unsafe {
++            unwinder
++                .walker()
++                .walk_stack_and_collect(regs, stack, pcs, sps)
++        },
++    }
++}
++
++#[cfg(all(feature = "unwind", target_arch = "aarch64"))]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn profiler_unwind_walk_stack_aarch64(
++    unwinder: &'static InProcessUnwinder,
++    walker: *mut InProcessWalker<'static>,
++    pc: u64,
++    lr: u64,
++    fp: u64,
++    sp: *const u64,
++    stack_base: *const u64,
++    output_pc_buf: *mut usize,
++    output_sp_buf: *mut usize,
++    output_buf_len: usize,
++    output_count: *mut usize,
++) {
++    let regs = framehop_in_process::Regs::new(pc, lr, sp as usize as u64, fp);
++    unsafe {
++        *output_count = walk(
++            unwinder,
++            walker,
++            &regs,
++            sp,
++            stack_base,
++            output_pc_buf,
++            output_sp_buf,
++            output_buf_len,
++        )
++    };
++}
++
++#[cfg(all(feature = "unwind", target_arch = "x86_64"))]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn profiler_unwind_walk_stack_x86_64(
++    unwinder: &'static InProcessUnwinder,
++    walker: *mut InProcessWalker<'static>,
++    ip: u64,
++    bp: u64,
++    sp: *const u64,
++    stack_base: *const u64,
++    output_pc_buf: *mut usize,
++    output_sp_buf: *mut usize,
++    output_buf_len: usize,
++    output_count: *mut usize,
++) {
++    let regs = framehop_in_process::Regs::new(ip, sp as usize as u64, bp);
++    unsafe {
++        *output_count = walk(
++            unwinder,
++            walker,
++            &regs,
++            sp,
++            stack_base,
++            output_pc_buf,
++            output_sp_buf,
++            output_buf_len,
++        )
++    };
++}
++
+ #[cfg(feature = "parse_elf")]
+ pub fn get_compact_symbol_table_from_file(
+     debug_path: &str,
+diff --git a/tools/profiler/tests/gtest/GeckoProfiler.cpp b/tools/profiler/tests/gtest/GeckoProfiler.cpp
+index a768523cc154f5676514efcb4b25ff2b96fe18d3..d73d9ce3e0c32c1e0975ee67d117d31d73800d67 100644
+--- a/tools/profiler/tests/gtest/GeckoProfiler.cpp
++++ b/tools/profiler/tests/gtest/GeckoProfiler.cpp
+@@ -5728,6 +5728,65 @@ TEST(GeckoProfiler, CaptureBacktraceIsRightSized)
+   profiler_stop();
+ }
+ 
++static uint32_t CountNativeFrames(mozilla::ProfileChunkedBuffer& aBacktrace) {
++  uint32_t count = 0;
++  aBacktrace.ReadEach([&](mozilla::ProfileBufferEntryReader& aER) {
++    auto kind = static_cast<ProfileBufferEntry::Kind>(
++        aER.ReadObject<ProfileBufferEntry::KindUnderlyingType>());
++    if (kind == ProfileBufferEntry::Kind::NativeLeafAddr) {
++      count++;
++    }
++    aER.SetRemainingBytes(0);
++  });
++  return count;
++}
++
++// Several threads capture backtraces at the same time, while the sampler
++// thread samples them, and while the native allocations feature captures the
++// backtraces of their allocations. None of this may deadlock.
++TEST(GeckoProfiler, ConcurrentBacktraces)
++{
++  const char* filters[] = {"GeckoMain", "Backtrace thread"};
++  profiler_start(
++      PROFILER_DEFAULT_ENTRIES, /* aInterval */ 0.1,
++      ProfilerFeature::StackWalk | ProfilerFeature::NativeAllocations, filters,
++      std::size(filters), 0);
++
++  constexpr int kThreadCount = 8;
++  constexpr int kBacktracesPerThread = 200;
++  Atomic<uint32_t> backtraceCount{0};
++  Atomic<uint32_t> backtracesWithNativeFrames{0};
++  std::vector<std::thread> threads;
++  for (int i = 0; i < kThreadCount; i++) {
++    threads.emplace_back([&]() {
++      char top;
++      profiler_register_thread("Backtrace thread", &top);
++      for (int j = 0; j < kBacktracesPerThread; j++) {
++        mozilla::UniquePtr<mozilla::ProfileChunkedBuffer> backtrace =
++            profiler_capture_backtrace();
++        if (backtrace) {
++          backtraceCount++;
++          if (CountNativeFrames(*backtrace) > 1) {
++            backtracesWithNativeFrames++;
++          }
++        }
++        std::vector<char> allocation(1000 * j);
++      }
++      profiler_unregister_thread();
++    });
++  }
++  for (std::thread& thread : threads) {
++    thread.join();
++  }
++  profiler_stop();
++
++  EXPECT_EQ(uint32_t(backtraceCount),
++            uint32_t(kThreadCount * kBacktracesPerThread));
++#if defined(MOZ_GECKO_PROFILER_UNWIND)
++  EXPECT_EQ(uint32_t(backtracesWithNativeFrames), uint32_t(backtraceCount));
++#endif
++}
++
+ // Microbenchmarks measuring marker insertion speed while the profiler is
+ // active, for single- and multi-threaded cases with tiny and large markers.
+ namespace {
