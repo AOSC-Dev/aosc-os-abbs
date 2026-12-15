@@ -1,0 +1,100 @@
+From 2deaeaa1b47ccddb8a65c477c798ddec3d0d1af0 Mon Sep 17 00:00:00 2001
+From: am11 <3840695+am11@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 19:12:27 +0200
+Subject: [PATCH] Retry smaller regions range reservation when computed range
+ does not fit
+
+When the regions range is computed (not set via GCRegionRange) and the
+reservation fails, keep halving it as long as it can still hold the
+initial regions. This lets a second runtime in the same process (e.g.
+CoreCLR loaded by the NativeAOT dotnet muxer) initialize on systems with
+a small user address space, such as riscv64 sv39 (256 GiB), where two
+128 GiB reservations cannot fit.
+
+An explicitly configured GCRegionRange still fails as before.
+
+Co-authored-by: Grok Build <cursoragent@cursor.com>
+---
+ src/runtime/src/coreclr/gc/gc.cpp        |  2 ++
+ src/runtime/src/coreclr/gc/gcpriv.h      |  1 +
+ src/runtime/src/coreclr/gc/init.cpp      | 23 ++++++++++++++++++++++-
+ src/runtime/src/coreclr/gc/interface.cpp |  1 +
+ 4 files changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/src/runtime/src/coreclr/gc/gc.cpp b/src/runtime/src/coreclr/gc/gc.cpp
+index 67bd2ae41d0..560804e3e3d 100644
+--- a/src/runtime/src/coreclr/gc/gc.cpp
++++ b/src/runtime/src/coreclr/gc/gc.cpp
+@@ -850,6 +850,8 @@ size_t      gc_heap::heap_hard_limit_oh[total_oh_count];
+ 
+ size_t      gc_heap::regions_range = 0;
+ 
++bool        gc_heap::regions_range_from_config_p = false;
++
+ #endif //USE_REGIONS
+ 
+ bool        affinity_config_specified_p = false;
+diff --git a/src/runtime/src/coreclr/gc/gcpriv.h b/src/runtime/src/coreclr/gc/gcpriv.h
+index e8ce0a41caa..7200fdf2d99 100644
+--- a/src/runtime/src/coreclr/gc/gcpriv.h
++++ b/src/runtime/src/coreclr/gc/gcpriv.h
+@@ -5406,6 +5406,7 @@ private:
+     PER_HEAP_ISOLATED_FIELD_INIT_ONLY uint8_t* bookkeeping_start;
+ #ifdef USE_REGIONS
+     PER_HEAP_ISOLATED_FIELD_INIT_ONLY size_t regions_range;
++    PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool regions_range_from_config_p;
+     PER_HEAP_ISOLATED_FIELD_INIT_ONLY bool enable_special_regions_p;
+ #else //USE_REGIONS
+     PER_HEAP_ISOLATED_FIELD_INIT_ONLY size_t eph_gen_starts_size;
+diff --git a/src/runtime/src/coreclr/gc/init.cpp b/src/runtime/src/coreclr/gc/init.cpp
+index eef1ccbafd3..616d2576774 100644
+--- a/src/runtime/src/coreclr/gc/init.cpp
++++ b/src/runtime/src/coreclr/gc/init.cpp
+@@ -894,10 +894,31 @@ HRESULT gc_heap::initialize_gc (size_t soh_segment_size,
+         // commit all upfront to simulate the "always committed" property.
+         bool use_real_large_pages = use_large_pages_p && !large_pages_emulation_mode_p;
+         uint8_t* reserve_range = (uint8_t*)virtual_alloc (reserve_size, use_real_large_pages);
++        if (!reserve_range && !regions_range_from_config_p && !use_large_pages_p)
++        {
++            // The computed range may not fit in the free address space, e.g. on 39-bit VA systems
++            // where another runtime in the same process already reserved its own range. Keep halving
++            // it while it can still hold the initial regions with the same headroom that was used to
++            // choose the region size.
++            size_t min_reserve_size = 2 * ((size_t)1 << min_segment_size_shr) * number_of_heaps * min_regions_per_heap;
++            while (!reserve_range && ((reserve_size / 2) >= min_reserve_size))
++            {
++                reserve_size = align_on_page (reserve_size / 2);
++                reserve_range = (uint8_t*)virtual_alloc (reserve_size, false);
++            }
++
++            if (reserve_range)
++            {
++                dprintf (1, ("Reserving %zd bytes for the regions range failed, reserved %zd bytes instead",
++                    regions_range, reserve_size));
++                regions_range = reserve_size;
++                GCConfig::SetGCRegionRange (regions_range);
++            }
++        }
+         if (!reserve_range)
+         {
+             log_init_error_to_host ("Reserving %zd bytes (%zd GiB) for the regions range failed, do you have a virtual memory limit set on this process?",
+-                reserve_size, gib (reserve_size));
++                regions_range, gib (regions_range));
+             return E_OUTOFMEMORY;
+         }
+         if (large_pages_emulation_mode_p)
+diff --git a/src/runtime/src/coreclr/gc/interface.cpp b/src/runtime/src/coreclr/gc/interface.cpp
+index 871c84ee737..3804ebb2cf8 100644
+--- a/src/runtime/src/coreclr/gc/interface.cpp
++++ b/src/runtime/src/coreclr/gc/interface.cpp
+@@ -325,6 +325,7 @@ HRESULT GCHeap::Initialize()
+ 
+ #ifdef USE_REGIONS
+     gc_heap::regions_range = (size_t)GCConfig::GetGCRegionRange();
++    gc_heap::regions_range_from_config_p = (gc_heap::regions_range != 0);
+     if (gc_heap::regions_range == 0)
+     {
+         if (gc_heap::heap_hard_limit)
+-- 
+2.56.1
+
