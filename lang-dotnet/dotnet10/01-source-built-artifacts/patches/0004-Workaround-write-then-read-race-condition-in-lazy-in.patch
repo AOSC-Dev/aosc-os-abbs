@@ -1,0 +1,174 @@
+From e69f0b3af43c6576a1ff6175e14381878a5dd430 Mon Sep 17 00:00:00 2001
+From: Student Main <studentmain@aosc.io>
+Date: Sat, 12 Dec 2026 09:20:47 +0800
+Subject: [PATCH 4/5] Workaround write then read race condition in lazy init
+ fields
+
+This commit is authored with assistance from AI/LLM:
+
+- Model: DeepSeek V4.1 Flash
+- Platform: none
+- Agent platform: LobeHub (https://lobehub.com/)
+
+Assisted-by: Deepseek
+---
+ .../Common/TypeSystem/Ecma/EcmaMethod.cs      | 35 ++++++++++------
+ .../tools/Common/TypeSystem/Ecma/EcmaType.cs  | 40 ++++++++++---------
+ 2 files changed, 44 insertions(+), 31 deletions(-)
+
+diff --git a/src/runtime/src/coreclr/tools/Common/TypeSystem/Ecma/EcmaMethod.cs b/src/runtime/src/coreclr/tools/Common/TypeSystem/Ecma/EcmaMethod.cs
+index 9a7edd11559..4d5d857f029 100644
+--- a/src/runtime/src/coreclr/tools/Common/TypeSystem/Ecma/EcmaMethod.cs
++++ b/src/runtime/src/coreclr/tools/Common/TypeSystem/Ecma/EcmaMethod.cs
+@@ -396,13 +396,16 @@ public override string Name
+         {
+             get
+             {
+-                if (_name == null)
+-                    return InitializeName();
+-                return _name;
++                string name = _name;
++                return name ?? InitializeName();
+             }
+         }
+ 
+-        private void ComputeGenericParameters()
++        // Diagnostic hook, off by default: NULLDIAG=1 makes the Instantiation getter verify
++        // that the value it just published is still the one the field holds.
++        private static readonly bool s_diag = System.Environment.GetEnvironmentVariable("NULLDIAG") == "1";
++
++        private TypeDesc[] ComputeGenericParameters()
+         {
+             var genericParameterHandles = MetadataReader.GetMethodDefinition(_handle).GetGenericParameters();
+             int count = genericParameterHandles.Count;
+@@ -414,21 +417,29 @@ private void ComputeGenericParameters()
+                 {
+                     genericParameters[i++] = new EcmaGenericParameter(Module, genericParameterHandle);
+                 }
+-                Interlocked.CompareExchange(ref _genericParameters, genericParameters, null);
+-            }
+-            else
+-            {
+-                _genericParameters = TypeDesc.EmptyTypes;
++                // CompareExchange returns the original value: null means our own store won,
++                // otherwise we return the array already published by a racing thread.
++                return Interlocked.CompareExchange(ref _genericParameters, genericParameters, null) ?? genericParameters;
+             }
++            _genericParameters = TypeDesc.EmptyTypes;
++            return TypeDesc.EmptyTypes;
+         }
+ 
+         public override Instantiation Instantiation
+         {
+             get
+             {
+-                if (_genericParameters == null)
+-                    ComputeGenericParameters();
+-                return new Instantiation(_genericParameters);
++                // Read the field exactly once and only ever use the local from here on: whether the
++                // store is not yet visible or a racing thread already published, null cannot escape.
++                TypeDesc[] backing = _genericParameters;
++                if (backing == null)
++                    backing = ComputeGenericParameters();
++                if (s_diag && !ReferenceEquals(_genericParameters, backing))
++                {
++                    System.Console.Error.WriteLine($"[NULLDIAG] Instantiation backing mismatch: handle=0x{_handle.GetHashCode():x8} field={(_genericParameters is null ? "null" : "other")}");
++                    System.Console.Error.Flush();
++                }
++                return new Instantiation(backing);
+             }
+         }
+ 
+diff --git a/src/runtime/src/coreclr/tools/Common/TypeSystem/Ecma/EcmaType.cs b/src/runtime/src/coreclr/tools/Common/TypeSystem/Ecma/EcmaType.cs
+index a444ebb2e3b..1321d6c2d42 100644
+--- a/src/runtime/src/coreclr/tools/Common/TypeSystem/Ecma/EcmaType.cs
++++ b/src/runtime/src/coreclr/tools/Common/TypeSystem/Ecma/EcmaType.cs
+@@ -90,7 +90,7 @@ public override TypeSystemContext Context
+             }
+         }
+ 
+-        private void ComputeGenericParameters()
++        private TypeDesc[] ComputeGenericParameters()
+         {
+             var genericParameterHandles = _typeDefinition.GetGenericParameters();
+             int count = genericParameterHandles.Count;
+@@ -102,21 +102,23 @@ private void ComputeGenericParameters()
+                 {
+                     genericParameters[i++] = new EcmaGenericParameter(_module, genericParameterHandle);
+                 }
+-                Interlocked.CompareExchange(ref _genericParameters, genericParameters, null);
+-            }
+-            else
+-            {
+-                _genericParameters = EmptyTypes;
++                // CompareExchange returns the original value: null means our own store won,
++                // otherwise we return the array already published by a racing thread.
++                return Interlocked.CompareExchange(ref _genericParameters, genericParameters, null) ?? genericParameters;
+             }
++            _genericParameters = EmptyTypes;
++            return EmptyTypes;
+         }
+ 
+         public override Instantiation Instantiation
+         {
+             get
+             {
+-                if (_genericParameters == null)
+-                    ComputeGenericParameters();
+-                return new Instantiation(_genericParameters);
++                // Read the field exactly once and only ever use the local from here on.
++                TypeDesc[] backing = _genericParameters;
++                if (backing == null)
++                    backing = ComputeGenericParameters();
++                return new Instantiation(backing);
+             }
+         }
+ 
+@@ -278,34 +280,34 @@ protected override TypeFlags ComputeTypeFlags(TypeFlags mask)
+         private string InitializeName()
+         {
+             var metadataReader = this.MetadataReader;
+-            _typeName = metadataReader.GetString(_typeDefinition.Name);
+-            return _typeName;
++            string name = metadataReader.GetString(_typeDefinition.Name);
++            _typeName = name;
++            return name;
+         }
+ 
+         public override string Name
+         {
+             get
+             {
+-                if (_typeName == null)
+-                    return InitializeName();
+-                return _typeName;
++                string name = _typeName;
++                return name ?? InitializeName();
+             }
+         }
+ 
+         private string InitializeNamespace()
+         {
+             var metadataReader = this.MetadataReader;
+-            _typeNamespace = metadataReader.GetString(_typeDefinition.Namespace);
+-            return _typeNamespace;
++            string name = metadataReader.GetString(_typeDefinition.Namespace);
++            _typeNamespace = name;
++            return name;
+         }
+ 
+         public override string Namespace
+         {
+             get
+             {
+-                if (_typeNamespace == null)
+-                    return InitializeNamespace();
+-                return _typeNamespace;
++                string name = _typeNamespace;
++                return name ?? InitializeNamespace();
+             }
+         }
+ 
+-- 
+2.56.1
+
