@@ -1,0 +1,417 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Markus Stange <mstange.moz@gmail.com>
+Date: Fri, 11 Dec 2026 19:33:32 +0000
+Subject: [PATCH 03/12] Bug 2101253 - Use framehop-in-process for profiler
+ stack walking on Linux, Android and FreeBSD. r?#profiler-reviewers
+
+This adds a stack walk for riscv64, loongarch64 and little-endian mips64
+next to the aarch64 and x86_64 ones. These architectures pass the program
+counter, the return address register, the stack pointer and the frame
+pointer. The signal handler now also reads the return address register on
+mips64. None of them has been tested on hardware.
+framehop-in-process supports FreeBSD on aarch64 and x86_64, and the C++
+side handles FreeBSD with the Linux code.
+
+These platforms don't report module loads and unloads, so
+RefreshInProcessUnwinder now calls framehop-in-process's
+refresh_modules. It runs when the unwinder is created and before each
+sampling pass, while no thread is suspended. It copies the dynamic
+linker's module list without holding any lock of the unwinder, because
+bionic runs library constructors under the dynamic linker's lock and a
+constructor may capture a backtrace. framehop-in-process reads each
+module's unwind info from its own read-only mapping of the module's file,
+which dlclose can't unmap, and keeps the mapping until no walker uses a
+module list with the module.
+
+LUL is no longer built where framehop-in-process is used. It remains on
+32-bit x86 Linux and Android and on big-endian mips64 Linux.
+
+Differential Revision: https://phabricator.services.mozilla.com/D348860
+---
+ toolkit/moz.configure                         |  9 +++-
+ tools/profiler/core/InProcessUnwinder.cpp     | 36 +++++++++++++-
+ tools/profiler/core/InProcessUnwinder.h       | 17 ++++++-
+ .../profiler/core/platform-linux-android.cpp  |  1 +
+ tools/profiler/core/platform.cpp              | 32 ++++++++++---
+ tools/profiler/moz.build                      | 39 +++++++--------
+ tools/profiler/rust-helper/src/lib.rs         | 48 +++++++++++++++++++
+ tools/profiler/tests/gtest/moz.build          | 17 ++++---
+ 8 files changed, 160 insertions(+), 39 deletions(-)
+
+diff --git a/toolkit/moz.configure b/toolkit/moz.configure
+index f3df4372204ec94b461799636d784be4de279951..773af4582662b8e9a05e36a744f73e4437fc209c 100644
+--- a/toolkit/moz.configure
++++ b/toolkit/moz.configure
+@@ -319,7 +319,14 @@ set_config("MOZ_GECKO_PROFILER_PARSE_ELF", gecko_profiler_parse_elf)
+ # Whether the Gecko profiler should use a Rust library to do stack unwinding.
+ @depends(target)
+ def gecko_profiler_unwind(target):
+-    if target.os == "OSX" and target.cpu in ("aarch64", "x86_64"):
++    if target.kernel == "Linux":
++        cpus = ("aarch64", "x86_64", "riscv64", "loongarch64", "mips64")
++    elif target.os == "OSX" or target.kernel == "FreeBSD":
++        cpus = ("aarch64", "x86_64")
++    else:
++        return None
++    # framehop-in-process supports little-endian mips64 only.
++    if target.cpu in cpus and target.endianness == "little":
+         return True
+ 
+ 
+diff --git a/tools/profiler/core/InProcessUnwinder.cpp b/tools/profiler/core/InProcessUnwinder.cpp
+index 2399ce50e432932275eb7fc0fd3d7059f231fe0c..6339ed6aa9b47e6f6d8a796590de82116f786749 100644
+--- a/tools/profiler/core/InProcessUnwinder.cpp
++++ b/tools/profiler/core/InProcessUnwinder.cpp
+@@ -25,6 +25,10 @@ void profiler_unwind_remove_module_macho(const void* unwinder,
+                                          const void* base_ptr);
+ #  endif
+ 
++#  if defined(XP_LINUX) || defined(XP_FREEBSD)
++void profiler_unwind_refresh_modules_elf(const void* unwinder);
++#  endif
++
+ // `walker` is a walker from profiler_unwind_create_walker, or null to walk
+ // with a walker that is made for this walk.
+ #  if defined(__aarch64__)
+@@ -39,6 +43,13 @@ void profiler_unwind_walk_stack_x86_64(
+     const uint64_t* const sp, const uint64_t* const stack_base,
+     uintptr_t* output_pc_buf, uintptr_t* output_sp_buf, size_t output_buf_len,
+     size_t* output_count);
++#  elif (defined(__riscv) && __riscv_xlen == 64) || defined(__loongarch64) || \
++      defined(__mips64)
++void profiler_unwind_walk_stack_riscv64_loongarch64_mips64(
++    const void* unwinder, void* walker, uint64_t pc, uint64_t ra, uint64_t fp,
++    const uint64_t* const sp, const uint64_t* const stack_base,
++    uintptr_t* output_pc_buf, uintptr_t* output_sp_buf, size_t output_buf_len,
++    size_t* output_count);
+ #  endif
+ }
+ #endif
+@@ -77,11 +88,20 @@ static bool CreateInProcessUnwinder() {
+ void EnsureInProcessUnwinder() {
+   static const bool sCreated = CreateInProcessUnwinder();
+   (void)sCreated;
++  // Fill the module list now, so that backtraces have native frames before
++  // the sampler thread's first refresh.
++  RefreshInProcessUnwinder();
+ }
+ 
+ bool RefreshInProcessUnwinder() {
+-  // dyld keeps the module list up to date.
+-  return sUnwinder != nullptr;
++  void* unwinder = sUnwinder;
++  if (!unwinder) {
++    return false;
++  }
++#  if defined(XP_LINUX) || defined(XP_FREEBSD)
++  profiler_unwind_refresh_modules_elf(unwinder);
++#  endif
++  return true;
+ }
+ 
+ /* static */ Maybe<UnwinderWalker> UnwinderWalker::ForCurrentThread() {
+@@ -135,6 +155,18 @@ void UnwinderWalker::WalkStackX86_64(/*OUT*/ uintptr_t* aFramePCs,
+                                     aStackBase, aFramePCs, aFrameSPs,
+                                     aFramesAvail, aFramesUsed);
+ }
++#  elif (defined(__riscv) && __riscv_xlen == 64) || defined(__loongarch64) || \
++      defined(__mips64)
++// RUNS IN NO-MALLOC CONTEXT
++void UnwinderWalker::WalkStackRiscv64LoongArch64Mips64(
++    /*OUT*/ uintptr_t* aFramePCs,
++    /*OUT*/ uintptr_t* aFrameSPs,
++    /*OUT*/ size_t* aFramesUsed, size_t aFramesAvail, size_t aPC, size_t aRA,
++    size_t aFP, const uint64_t* aSP, const uint64_t* aStackBase) {
++  profiler_unwind_walk_stack_riscv64_loongarch64_mips64(
++      sUnwinder, mWalker, aPC, aRA, aFP, aSP, aStackBase, aFramePCs, aFrameSPs,
++      aFramesAvail, aFramesUsed);
++}
+ #  endif
+ 
+ #else  // MOZ_GECKO_PROFILER_UNWIND
+diff --git a/tools/profiler/core/InProcessUnwinder.h b/tools/profiler/core/InProcessUnwinder.h
+index 4f7685c18105f2e48146da2f4def9c2e8ed5187d..22bfaf1573ab73e00de528fc7ad06d9966de8c52 100644
+--- a/tools/profiler/core/InProcessUnwinder.h
++++ b/tools/profiler/core/InProcessUnwinder.h
+@@ -29,8 +29,12 @@ namespace mozilla::profiler {
+ // on macOS, this registers dyld callbacks, which run under dyld's lock.
+ void EnsureInProcessUnwinder();
+ 
+-// Brings the unwinder up to date for a sampling pass. Don't call it while a
+-// thread is suspended for sampling. Returns false if there is no unwinder.
++// Brings the module list up to date on platforms without load and unload
++// notifications. Returns false if there is no unwinder.
++//
++// Don't call it while a thread is suspended for sampling, or from inside
++// dlopen or dlclose: on Linux it takes the dynamic linker's lock and
++// allocates.
+ bool RefreshInProcessUnwinder();
+ 
+ // Walks stacks with the unwinder.
+@@ -70,6 +74,15 @@ class MOZ_STACK_CLASS UnwinderWalker final {
+                        /*OUT*/ size_t* aFramesUsed, size_t aFramesAvail,
+                        size_t aIP, size_t aBP, const uint64_t* aSP,
+                        const uint64_t* aStackBase);
++#elif (defined(__riscv) && __riscv_xlen == 64) || defined(__loongarch64) || \
++    defined(__mips64)
++  void WalkStackRiscv64LoongArch64Mips64(/*OUT*/ uintptr_t* aFramePCs,
++                                         /*OUT*/ uintptr_t* aFrameSPs,
++                                         /*OUT*/ size_t* aFramesUsed,
++                                         size_t aFramesAvail, size_t aPC,
++                                         size_t aRA, size_t aFP,
++                                         const uint64_t* aSP,
++                                         const uint64_t* aStackBase);
+ #endif
+ 
+  private:
+diff --git a/tools/profiler/core/platform-linux-android.cpp b/tools/profiler/core/platform-linux-android.cpp
+index 2c4f0bf9ea3034213ca13282bc4f939159ba45b8..75171ef1b4310e47d43626d2cad86e7feb98312a 100644
+--- a/tools/profiler/core/platform-linux-android.cpp
++++ b/tools/profiler/core/platform-linux-android.cpp
+@@ -112,6 +112,7 @@ static void PopulateRegsFromContext(Registers& aRegs, ucontext_t* aContext) {
+   aRegs.mPC = reinterpret_cast<Address>(mcontext.pc);
+   aRegs.mSP = reinterpret_cast<Address>(mcontext.gregs[29]);
+   aRegs.mFP = reinterpret_cast<Address>(mcontext.gregs[30]);
++  aRegs.mRA = reinterpret_cast<Address>(mcontext.gregs[31]);
+ #elif defined(GP_PLAT_loongarch64_linux)
+   aRegs.mPC = reinterpret_cast<Address>(mcontext.__pc);
+   aRegs.mSP = reinterpret_cast<Address>(mcontext.__gregs[3]);
+diff --git a/tools/profiler/core/platform.cpp b/tools/profiler/core/platform.cpp
+index f1f6c8361c3e8e671870fb901fc991e7582de937..03f05a624acfce0303cd94dd05a4fe52abd29986 100644
+--- a/tools/profiler/core/platform.cpp
++++ b/tools/profiler/core/platform.cpp
+@@ -224,13 +224,16 @@ BOOL WINAPI GetThreadInformation(
+ #  include "EHABIStackWalk.h"
+ #endif
+ 
+-// Linux/BSD builds use LUL, which uses DWARF info to unwind stacks.
+-#if defined(GP_PLAT_amd64_linux) || defined(GP_PLAT_x86_linux) ||           \
+-    defined(GP_PLAT_amd64_android) || defined(GP_PLAT_x86_android) ||       \
+-    defined(GP_PLAT_mips64_linux) || defined(GP_PLAT_arm64_linux) ||        \
+-    defined(GP_PLAT_arm64_android) || defined(GP_PLAT_amd64_freebsd) ||     \
+-    defined(GP_PLAT_arm64_freebsd) || defined(GP_PLAT_loongarch64_linux) || \
+-    defined(GP_PLAT_riscv64_linux)
++// Linux/BSD builds without the framehop-based unwinder use LUL, which uses
++// DWARF info to unwind stacks. LUL reads all unwind info when the profiler
++// starts, which is slow.
++#if (defined(GP_PLAT_amd64_linux) || defined(GP_PLAT_x86_linux) ||           \
++     defined(GP_PLAT_amd64_android) || defined(GP_PLAT_x86_android) ||       \
++     defined(GP_PLAT_mips64_linux) || defined(GP_PLAT_arm64_linux) ||        \
++     defined(GP_PLAT_arm64_android) || defined(GP_PLAT_amd64_freebsd) ||     \
++     defined(GP_PLAT_arm64_freebsd) || defined(GP_PLAT_loongarch64_linux) || \
++     defined(GP_PLAT_riscv64_linux)) &&                                      \
++    !defined(MOZ_GECKO_PROFILER_UNWIND)
+ #  define HAVE_NATIVE_UNWIND
+ #  define USE_LUL_STACKWALK
+ #  include "lul/LulMain.h"
+@@ -2212,6 +2215,8 @@ static const char* const kMainThreadName = "GeckoMain";
+ #  define UNWINDING_REGS_HAVE_RA_T3
+ #elif defined(GP_PLAT_riscv64_linux)
+ #  define UNWINDING_REGS_HAVE_RA_T0
++#elif defined(GP_PLAT_mips64_linux) || defined(GP_PLAT_mips64_android)
++#  define UNWINDING_REGS_HAVE_RA
+ #endif
+ 
+ // The registers used for stack unwinding and a few other sampling purposes.
+@@ -2246,6 +2251,8 @@ class Registers {
+ #elif defined(UNWINDING_REGS_HAVE_RA_T0)
+   Address mRA{nullptr};  // Return address register.
+   Address mT0{nullptr};  // Temp for frame pointer.
++#elif defined(UNWINDING_REGS_HAVE_RA)
++  Address mRA{nullptr};  // Return address register.
+ #endif
+ 
+ #if defined(GP_OS_linux) || defined(GP_OS_android) || defined(GP_OS_freebsd)
+@@ -2777,6 +2784,14 @@ static void DoProfilerUnwind(
+       MAX_NATIVE_FRAMES, reinterpret_cast<size_t>(aRegs.mPC),
+       reinterpret_cast<size_t>(aRegs.mFP), reinterpret_cast<uint64_t*>(start),
+       reinterpret_cast<uint64_t*>(end));
++#  elif (defined(__riscv) && __riscv_xlen == 64) || defined(__loongarch64) || \
++      defined(__mips64)
++  aUnwinder.WalkStackRiscv64LoongArch64Mips64(
++      reinterpret_cast<uintptr_t*>(aNativeStack.mPCs),
++      reinterpret_cast<uintptr_t*>(aNativeStack.mSPs), &aNativeStack.mCount,
++      MAX_NATIVE_FRAMES, reinterpret_cast<size_t>(aRegs.mPC),
++      reinterpret_cast<size_t>(aRegs.mRA), reinterpret_cast<size_t>(aRegs.mFP),
++      reinterpret_cast<uint64_t*>(start), reinterpret_cast<uint64_t*>(end));
+ #  else
+ #    error "MOZ_GECKO_PROFILER_UNWIND enabled on unsupported architecture"
+ #  endif
+@@ -3067,6 +3082,9 @@ static void DoNativeBacktrace(
+ #  elif defined(USE_MOZ_STACK_WALK)
+   DoMozStackWalkBacktrace(aThreadData, aRegs, aNativeStack,
+                           aStackWalkControlIfSupported);
++#  elif defined(MOZ_GECKO_PROFILER_UNWIND)
++  // The framehop-based unwinder is the only one on this platform, and the
++  // caller didn't pass it in: produce no native frames.
+ #  else
+ #    error "Invalid configuration"
+ #  endif
+diff --git a/tools/profiler/moz.build b/tools/profiler/moz.build
+index dd289eb67f86228ce89beba8c90ce4308cdf6f0f..67f4a435f2e2d5622334298c12240e083fa1dcb1 100644
+--- a/tools/profiler/moz.build
++++ b/tools/profiler/moz.build
+@@ -44,6 +44,18 @@ XPCOM_MANIFESTS += [
+     "gecko/components.conf",
+ ]
+ 
++# LUL reads all unwind info at profiler startup, which takes a long time. The
++# framehop-based unwinder replaces it where it is available.
++lul_sources = [
++    "lul/AutoObjectMapper.cpp",
++    "lul/LulCommon.cpp",
++    "lul/LulDwarf.cpp",
++    "lul/LulDwarfSummariser.cpp",
++    "lul/LulElf.cpp",
++    "lul/LulMain.cpp",
++    "lul/platform-linux-lul.cpp",
++]
++
+ # Keep in sync with ProfilerPlatformMacros.h
+ if CONFIG["OS_TARGET"] == "Android" and CONFIG["TARGET_CPU"] in (
+     "aarch64",
+@@ -54,14 +66,9 @@ if CONFIG["OS_TARGET"] == "Android" and CONFIG["TARGET_CPU"] in (
+     UNIFIED_SOURCES += [
+         "core/ProfilerCPUFreq-linux-android.cpp",
+         "gecko/nsProfiler.cpp",
+-        "lul/AutoObjectMapper.cpp",
+-        "lul/LulCommon.cpp",
+-        "lul/LulDwarf.cpp",
+-        "lul/LulDwarfSummariser.cpp",
+-        "lul/LulElf.cpp",
+-        "lul/LulMain.cpp",
+-        "lul/platform-linux-lul.cpp",
+     ]
++    if not CONFIG["MOZ_GECKO_PROFILER_UNWIND"]:
++        UNIFIED_SOURCES += lul_sources
+     if CONFIG["TARGET_CPU"] == "aarch64":
+         SOURCES += [
+             "core/PowerCounters-android.cpp",
+@@ -93,14 +100,9 @@ elif CONFIG["OS_TARGET"] == "Linux" and CONFIG["TARGET_CPU"] in (
+     UNIFIED_SOURCES += [
+         "core/ProfilerCPUFreq-linux-android.cpp",
+         "gecko/nsProfiler.cpp",
+-        "lul/AutoObjectMapper.cpp",
+-        "lul/LulCommon.cpp",
+-        "lul/LulDwarf.cpp",
+-        "lul/LulDwarfSummariser.cpp",
+-        "lul/LulElf.cpp",
+-        "lul/LulMain.cpp",
+-        "lul/platform-linux-lul.cpp",
+     ]
++    if not CONFIG["MOZ_GECKO_PROFILER_UNWIND"]:
++        UNIFIED_SOURCES += lul_sources
+     if CONFIG["TARGET_CPU"] == "x86_64":
+         UNIFIED_SOURCES += [
+             "core/PowerCounters-linux.cpp",
+@@ -123,14 +125,9 @@ elif CONFIG["OS_TARGET"] == "Linux" and CONFIG["TARGET_CPU"] in (
+ elif CONFIG["OS_TARGET"] == "FreeBSD" and CONFIG["TARGET_CPU"] in ("aarch64", "x86_64"):
+     UNIFIED_SOURCES += [
+         "gecko/nsProfiler.cpp",
+-        "lul/AutoObjectMapper.cpp",
+-        "lul/LulCommon.cpp",
+-        "lul/LulDwarf.cpp",
+-        "lul/LulDwarfSummariser.cpp",
+-        "lul/LulElf.cpp",
+-        "lul/LulMain.cpp",
+-        "lul/platform-linux-lul.cpp",
+     ]
++    if not CONFIG["MOZ_GECKO_PROFILER_UNWIND"]:
++        UNIFIED_SOURCES += lul_sources
+     if not CONFIG["MOZ_CRASHREPORTER"]:
+         SOURCES += [
+             "/toolkit/crashreporter/google-breakpad/src/common/linux/elfutils.cc",
+diff --git a/tools/profiler/rust-helper/src/lib.rs b/tools/profiler/rust-helper/src/lib.rs
+index d8a269cbc342ab89ef64a76a31748c5c170a061b..e113b944a825ebd5451ecfad33c4429f93660b83 100644
+--- a/tools/profiler/rust-helper/src/lib.rs
++++ b/tools/profiler/rust-helper/src/lib.rs
+@@ -64,6 +64,17 @@ pub unsafe extern "C" fn profiler_unwind_remove_module_macho(
+     unsafe { unwinder.remove_module_macho(base_ptr) };
+ }
+ 
++/// Brings the module list up to date. See
++/// `framehop_in_process::Unwinder::refresh_modules`.
++#[cfg(all(
++    feature = "unwind",
++    any(target_os = "linux", target_os = "android", target_os = "freebsd")
++))]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn profiler_unwind_refresh_modules_elf(unwinder: &InProcessUnwinder) {
++    unsafe { unwinder.refresh_modules() };
++}
++
+ /// Walks with `walker`, or with a walker that is made for this walk if
+ /// `walker` is null.
+ #[cfg(feature = "unwind")]
+@@ -149,6 +160,43 @@ pub unsafe extern "C" fn profiler_unwind_walk_stack_x86_64(
+     };
+ }
+ 
++#[cfg(all(
++    feature = "unwind",
++    any(
++        target_arch = "riscv64",
++        target_arch = "loongarch64",
++        all(target_arch = "mips64", target_endian = "little")
++    )
++))]
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn profiler_unwind_walk_stack_riscv64_loongarch64_mips64(
++    unwinder: &'static InProcessUnwinder,
++    walker: *mut InProcessWalker<'static>,
++    pc: u64,
++    ra: u64,
++    fp: u64,
++    sp: *const u64,
++    stack_base: *const u64,
++    output_pc_buf: *mut usize,
++    output_sp_buf: *mut usize,
++    output_buf_len: usize,
++    output_count: *mut usize,
++) {
++    let regs = framehop_in_process::Regs::new(pc, ra, sp as usize as u64, fp);
++    unsafe {
++        *output_count = walk(
++            unwinder,
++            walker,
++            &regs,
++            sp,
++            stack_base,
++            output_pc_buf,
++            output_sp_buf,
++            output_buf_len,
++        )
++    };
++}
++
+ #[cfg(feature = "parse_elf")]
+ pub fn get_compact_symbol_table_from_file(
+     debug_path: &str,
+diff --git a/tools/profiler/tests/gtest/moz.build b/tools/profiler/tests/gtest/moz.build
+index 86542916f835e2748b699b31dd34b8a8e92de61d..9ada3848741f204753717b4d8520712b826a1a5e 100644
+--- a/tools/profiler/tests/gtest/moz.build
++++ b/tools/profiler/tests/gtest/moz.build
+@@ -2,12 +2,17 @@
+ # License, v. 2.0. If a copy of the MPL was not distributed with this
+ # file, you can obtain one at http://mozilla.org/MPL/2.0/.
+ 
+-if CONFIG["OS_TARGET"] in ("Android", "Linux") and CONFIG["TARGET_CPU"] in (
+-    "arm",
+-    "aarch64",
+-    "x86_64",
+-    "loongarch64",
+-    "riscv64",
++if (
++    CONFIG["OS_TARGET"] in ("Android", "Linux")
++    and CONFIG["TARGET_CPU"]
++    in (
++        "arm",
++        "aarch64",
++        "x86_64",
++        "loongarch64",
++        "riscv64",
++    )
++    and not CONFIG["MOZ_GECKO_PROFILER_UNWIND"]
+ ):
+     UNIFIED_SOURCES += [
+         "LulTest.cpp",
