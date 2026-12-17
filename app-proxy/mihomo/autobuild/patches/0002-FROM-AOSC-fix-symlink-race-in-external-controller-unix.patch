@@ -1,0 +1,150 @@
+From c8ec31d2be64fc26c57e6add10e3072e13133f21 Mon Sep 17 00:00:00 2001
+From: Cherrling <me@cherr.cc>
+Date: Fri, 18 Dec 2026 03:44:44 +0800
+Subject: [PATCH] FROM AOSC: fix symlink race in external-controller-unix
+
+Avoid path-based unlink/chmod TOCTOU races in startUnix() by pinning the
+parent directory fd, refusing to unlink non-socket paths, verifying the
+bound socket via openat(O_PATH|O_NOFOLLOW) and fstat, and applying chmod
+0666 through /proc/self/fd/<fd>.
+
+Ref: https://songsanggggg.github.io/posts/mihomo-unix-controller-symlink-race.html
+Signed-off-by: Cherrling <me@cherr.cc>
+---
+ hub/route/server.go | 90 +++++++++++++++++++++++++++++++++------------
+ 1 file changed, 67 insertions(+), 23 deletions(-)
+
+diff --git a/hub/route/server.go b/hub/route/server.go
+index 6d37d48..6b8184b 100644
+--- a/hub/route/server.go
++++ b/hub/route/server.go
+@@ -5,12 +5,13 @@ import (
+ 	"context"
+ 	"crypto/subtle"
+ 	"encoding/json"
++	"errors"
++	"fmt"
+ 	"net"
+ 	"os"
+ 	"path/filepath"
+ 	"runtime/debug"
+ 	"strings"
+-	"syscall"
+ 	"time"
+ 
+ 	"github.com/metacubex/mihomo/adapter/inbound"
+@@ -28,6 +29,7 @@ import (
+ 	"github.com/metacubex/chi/render"
+ 	"github.com/metacubex/http"
+ 	"github.com/metacubex/tls"
++	"golang.org/x/sys/unix"
+ )
+ 
+ var (
+@@ -248,6 +250,69 @@ func startTLS(cfg *Config) {
+ 	}
+ }
+ 
++func listenUnixSocket(ctx context.Context, addr string) (net.Listener, error) {
++	dir := filepath.Dir(addr)
++	if _, err := os.Stat(dir); os.IsNotExist(err) {
++		if err := os.MkdirAll(dir, 0o755); err != nil {
++			return nil, err
++		}
++	}
++
++	dirfd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
++	if err != nil {
++		return nil, err
++	}
++	defer unix.Close(dirfd)
++
++	base := filepath.Base(addr)
++	var st unix.Stat_t
++	if err := unix.Fstatat(dirfd, base, &st, unix.AT_SYMLINK_NOFOLLOW); err == nil {
++		if (st.Mode & unix.S_IFMT) != unix.S_IFSOCK {
++			return nil, fmt.Errorf("refusing to remove non-socket path: %s", addr)
++		}
++		if err := unix.Unlinkat(dirfd, base, 0); err != nil && !errors.Is(err, unix.ENOENT) {
++			return nil, err
++		}
++	} else if !errors.Is(err, unix.ENOENT) {
++		return nil, err
++	}
++
++	lc := inbound.NewListenConfig()
++	lc.SetRouteMark(0)
++	l, err := lc.Listen(ctx, "unix", addr)
++	if err != nil {
++		return nil, err
++	}
++	ok := false
++	defer func() {
++		if !ok {
++			if ul, isUnix := l.(*net.UnixListener); isUnix {
++				ul.SetUnlinkOnClose(false)
++			}
++			_ = l.Close()
++		}
++	}()
++
++	fd, err := unix.Openat(dirfd, base, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
++	if err != nil {
++		return nil, err
++	}
++	defer unix.Close(fd)
++
++	var sockSt unix.Stat_t
++	if err := unix.Fstat(fd, &sockSt); err != nil {
++		return nil, err
++	}
++	if (sockSt.Mode&unix.S_IFMT) != unix.S_IFSOCK || sockSt.Uid != uint32(os.Geteuid()) {
++		return nil, fmt.Errorf("unexpected unix socket path: %s", addr)
++	}
++	if err := unix.Chmod(fmt.Sprintf("/proc/self/fd/%d", fd), 0o666); err != nil {
++		return nil, err
++	}
++	ok = true
++	return l, nil
++}
++
+ func startUnix(cfg *Config) {
+ 	// first stop existing server
+ 	if unixServer != nil {
+@@ -258,32 +323,11 @@ func startUnix(cfg *Config) {
+ 	// handle addr
+ 	if len(cfg.UnixAddr) > 0 {
+ 		addr := C.Path.Resolve(cfg.UnixAddr)
+-
+-		dir := filepath.Dir(addr)
+-		if _, err := os.Stat(dir); os.IsNotExist(err) {
+-			if err := os.MkdirAll(dir, 0o755); err != nil {
+-				log.Errorln("External controller unix listen error: %s", err)
+-				return
+-			}
+-		}
+-
+-		// https://devblogs.microsoft.com/commandline/af_unix-comes-to-windows/
+-		//
+-		// Note: As mentioned above in the ‘security’ section, when a socket binds a socket to a valid pathname address,
+-		// a socket file is created within the filesystem. On Linux, the application is expected to unlink
+-		// (see the notes section in the man page for AF_UNIX) before any other socket can be bound to the same address.
+-		// The same applies to Windows unix sockets, except that, DeleteFile (or any other file delete API)
+-		// should be used to delete the socket file prior to calling bind with the same path.
+-		_ = syscall.Unlink(addr)
+-
+-		lc := inbound.NewListenConfig()
+-		lc.SetRouteMark(0) // don't set route mark for unix socket
+-		l, err := lc.Listen(context.Background(), "unix", addr)
++		l, err := listenUnixSocket(context.Background(), addr)
+ 		if err != nil {
+ 			log.Errorln("External controller unix listen error: %s", err)
+ 			return
+ 		}
+-		_ = os.Chmod(addr, 0o666)
+ 		log.Infoln("RESTful API unix listening at: %s", l.Addr().String())
+ 
+ 		server := &http.Server{
+-- 
+2.55.0
+
