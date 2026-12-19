@@ -17,7 +17,7 @@ WAVE1=(
 	libsigsegv
 	m4
 	flex
-	gcc-15
+	gcc-16
 	gcc
 	aosc-aaa
 	bzip2
@@ -41,6 +41,12 @@ WAVE1=(
 	libmd
 	dpkg
 	openssl
+	libtasn1
+	p11-kit
+	nspr
+	sqlite
+	nss
+	make-ca
 	ca-certs
 	c-ares
 	jansson
@@ -51,7 +57,6 @@ WAVE1=(
 	nghttp2
 	curl
 	nettle
-	libtasn1
 	gnutls
 	expat
 	tcl
@@ -128,7 +133,6 @@ WAVE1=(
 )
 
 WAVE2=(
-	coreutils
 	lzo
 	btrfs-progs
 	json-c
@@ -144,8 +148,6 @@ WAVE2=(
 	gobject-introspection
 	# Rebuild again for gir schemas.
 	glib
-	lvm2
-	cryptsetup
 	itstool
 	autoconf-archive
 	dbus
@@ -182,7 +184,6 @@ WAVE2=(
 	libpaper
 	libidn
 	ijs
-	transfig
 	gnupg
 	gptfdisk
 	os-prober
@@ -192,18 +193,9 @@ WAVE2=(
 	systemd
 	polkit
 	rfkill
-	smartmontools
 	sysfsutils
-	trousers
 	xfsprogs
 	sudo
-	bcache-tools
-	mdadm
-	multipath-tools
-	mtd-utils
-	nvme-cli
-	quota-tools
-	sg3-utils
 	genfstab
 	kernel-tools
 	exfat-utils
@@ -212,6 +204,7 @@ WAVE2=(
 	hddtemp
 	powertop
 	apt-file
+	admin-base
 	nano
 	vim
 	editor-base
@@ -250,7 +243,7 @@ WAVE3=(
 	htop
 	lsb-release
 	lshw
-	# librsvg # We will figure it out ...
+	librsvg
 	lsof
 	lsscsi
 	lz4
