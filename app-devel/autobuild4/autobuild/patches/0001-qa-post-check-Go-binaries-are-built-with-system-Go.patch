@@ -1,0 +1,138 @@
+From f91beceebeb455a081cebe65ebea62a240e35bcb Mon Sep 17 00:00:00 2001
+From: CAB233 <yidaduizuoye@foxmail.com>
+Date: Mon, 21 Dec 2026 21:43:22 +0800
+Subject: [PATCH] qa/post: check Go binaries are built with system Go
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- Export GOTOOLCHAIN=local in proc/10-env-setup.sh as a build-time guard.
+- Add QA (E341) for Go toolchain version mismatches and QA (E342) when
+  Go binaries are present without system Go installed.
+- Add ABQA_NO_GO_CHECK (default: no, registered in sets/exports.json) to
+  allow opting out for legitimate exceptions (e.g., the go package itself).
+
+AI Assistance Usage Declaration
+This commit is authored with assistance from AI/LLM:
+- Model: `Google Gemini`
+- Platform: Google Antigravity
+- Agent platform: Antigravity CLI
+- Prompt:
+```
+/grill-me 我想实现qa时检查go程序是否使用了系统的go进行了构建，防止安全更新重构时部分包使用了自己下载的go进行构建
+（经交互式需求确认后，先实现初版并按反馈改为纯 Bash + readelf + go version）
+```
+---
+ lib/default-defines.sh |  1 +
+ proc/10-env-setup.sh   |  3 +++
+ qa/post/go_version.sh  | 60 ++++++++++++++++++++++++++++++++++++++++++
+ sets/exports.json      |  3 ++-
+ 4 files changed, 66 insertions(+), 1 deletion(-)
+ create mode 100644 qa/post/go_version.sh
+
+diff --git a/lib/default-defines.sh b/lib/default-defines.sh
+index 776e17f..ddd354f 100644
+--- a/lib/default-defines.sh
++++ b/lib/default-defines.sh
+@@ -100,6 +100,7 @@ RECONF=yes
+ 
+ ##Packaging info
+ ABQA=yes
++ABQA_NO_GO_CHECK=no
+ ABINSTALL="dpkg"
+ 
+ # Default to allow build for mainline architectures only
+diff --git a/proc/10-env-setup.sh b/proc/10-env-setup.sh
+index 304a5c9..fe88921 100644
+--- a/proc/10-env-setup.sh
++++ b/proc/10-env-setup.sh
+@@ -24,3 +24,6 @@ export COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+ # differs from the project's declared version, instead of downloading the
+ # declared upstream version, which may fail as pnpm 12+ is platfrom-dependent.
+ export pnpm_config_pm_on_fail=warn
++
++# Note: Prevent Go from automatically downloading external toolchains.
++export GOTOOLCHAIN=local
+diff --git a/qa/post/go_version.sh b/qa/post/go_version.sh
+new file mode 100644
+index 0000000..0b4fa36
+--- /dev/null
++++ b/qa/post/go_version.sh
+@@ -0,0 +1,60 @@
++#!/bin/bash
++# qa/post/go_version.sh: QA checks for Go binaries built with system Go
++if bool "$ABQA_NO_GO_CHECK" ; then
++	# Skip Go version QA if disabled.
++	return
++fi
++
++# Collect existing binary directories.
++scan_dirs=()
++for dir in "${BIN_DIRS[@]}" ; do
++	if [ -d "$PKGDIR/$dir" ] ; then
++		scan_dirs+=("$PKGDIR/${dir%/}")
++	fi
++done
++if [ "${#scan_dirs[@]}" -lt 1 ] ; then
++	return
++fi
++
++# Find Go ELF binaries by checking ELF magic and .go.buildinfo section
++go_bins=()
++IFS=$'\n'
++FILES=($(find "${scan_dirs[@]}" -type f | sort))
++unset IFS
++for f in "${FILES[@]}" ; do
++	# Check if it is an ELF file by checking its magic
++	read -r -N4 content < "$f" || continue
++	if [ "$content" == $'\x7fELF' ] ; then
++		if readelf -W -S "$f" 2>/dev/null | grep -q '\.go\.buildinfo' ; then
++			go_bins+=("$f")
++		fi
++	fi
++done
++if [ "${#go_bins[@]}" -lt 1 ] ; then
++	return
++fi
++
++# Check if system Go is installed
++if [ ! -x /usr/bin/go ] ; then
++	IFS=$'\n'
++	aberr "QA (E342): Go binary/binaries found in package, but system Go (/usr/bin/go) is not installed." | \
++		tee -a "$SRCDIR"/abqaerr.log
++	unset IFS
++	return
++fi
++
++# Compare each Go binary's embedded Go version against system Go
++sys_go_ver="$(env -u GOROOT GOTOOLCHAIN=local /usr/bin/go env GOVERSION)"
++badfiles=()
++for f in "${go_bins[@]}" ; do
++	bin_go_ver="$(env -u GOROOT GOTOOLCHAIN=local /usr/bin/go version "$f" 2>/dev/null | awk '{print $NF}')"
++	if [ "$bin_go_ver" != "$sys_go_ver" ] ; then
++		badfiles+=("${f#"$PKGDIR"/} (built with: ${bin_go_ver:-unknown}, expected: ${sys_go_ver})")
++	fi
++done
++if [ "${#badfiles[@]}" -ge 1 ] ; then
++	IFS=$'\n'
++	aberr "QA (E341): Go binary/binaries not built with system Go (${sys_go_ver}):\n\n${badfiles[*]}\n" | \
++		tee -a "$SRCDIR"/abqaerr.log
++	unset IFS
++fi
+diff --git a/sets/exports.json b/sets/exports.json
+index 5e5cba1..1fea17d 100644
+--- a/sets/exports.json
++++ b/sets/exports.json
+@@ -48,7 +48,8 @@
+     "NOLTO",
+     "NOSTATIC",
+     "RECONF",
+-    "ABPATCHLAX"
++    "ABPATCHLAX",
++    "ABQA_NO_GO_CHECK"
+   ],
+   "offical_builds": [
+     "AUTOTOOLS_AFTER",
+-- 
+2.56.1
+
