@@ -24,7 +24,7 @@ for multiple architectures:
     - i486: Intel 80486 compatible or newer (i486-aosc-linux-gnu).
 - ARM...
     - AArch64 (aarch64-aosc-linux-gnu)
-    - ARMv7: with NEON support (armv7a-aosc-linux-gnueabihf)
+    - ARMv7: with NEON support (armv7l-aosc-linux-gnueabihf)
 - PowerPC (Big Endian)...
     - PowerPC 32-bit: Apple G3/G4, IBM 7xx/74xx (powerpc-aosc-linux-gnu).
     - PowerPC 64-bit: Apple G5, IBM PowerPC 970 (powerpc64-aosc-linux-gnu).
