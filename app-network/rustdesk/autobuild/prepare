@@ -1,0 +1,103 @@
+# FIXME: Upstream Linux builds still default to Flutter 3.24.5 and only use
+#        the 3.44 source patches and pubspec.lock diff for selected targets.
+#        Keep this version and the lockfile diff in sync until upstream
+#        switches Linux builds over to 3.44.
+FLUTTER_VERSION=3.44.9
+# Keep these in sync with .github/workflows/bridge.yml.
+CARGO_EXPAND_VERSION=1.0.95
+FRB_VERSION=1.80.1
+
+# FIXME: ACBS submodule gitfiles point into a shared source cache.
+#        Concurrent checkouts can change core.worktree under Cargo.
+#        Use the hbb_common gitlink revision pinned in spec instead.
+abinfo "Installing the pinned hbb_common sources ..."
+mkdir -pv "$SRCDIR"/libs/hbb_common
+cp -av "$SRCDIR"/../hbb_common/. "$SRCDIR"/libs/hbb_common/
+
+abinfo "Patching hwcodec to link system FFmpeg via pkg-config ..."
+pushd "$SRCDIR"/../hwcodec
+ab_apply_patches "$SRCDIR"/autobuild/patches/*.patch.deferred.hwcodec
+popd
+
+# The tray and server may have already exited when systemd stops the unit.
+abinfo "Allowing RustDesk to stop when no helper processes remain ..."
+sed -i 's|^ExecStop=pkill |ExecStop=-/usr/bin/pkill |' \
+    "$SRCDIR"/res/rustdesk.service
+
+abinfo "Clarifying the desktop entry description ..."
+sed -i 's/^Comment=Remote Desktop$/Comment=Connect to remote desktops/' \
+    "$SRCDIR"/res/rustdesk.desktop
+
+abinfo "Mapping Flutter architecture ..."
+if ab_match_arch amd64; then
+    export FLUTTER_ARCH="x64"
+elif ab_match_arch arm64; then
+    export FLUTTER_ARCH="arm64"
+else
+    abdie "Unsupported architecture: $ABHOST"
+fi
+
+abinfo "Applying upstream Flutter 3.44 source and lockfile patches ..."
+pushd "$SRCDIR"
+bash "$SRCDIR"/.github/patches/apply_flutter_3.44_source_patches.sh
+popd
+
+abinfo "Setting up Flutter $FLUTTER_VERSION via fvm ..."
+export FVM_USE_GIT_CACHE=false
+export DART_SUPPRESS_ANALYTICS=true
+export FLUTTER_SUPPRESS_ANALYTICS=true
+fvm install "$FLUTTER_VERSION"
+fvm global "$FLUTTER_VERSION"
+fvm flutter --disable-analytics
+fvm dart --disable-analytics
+
+# FIXME: AOSC libyuv lacks the .pc file required by scrap's
+#        linux-pkg-config feature. Keep the workaround local to this build.
+abinfo "Preparing local pkg-config metadata for libyuv ..."
+mkdir -pv "$SRCDIR"/.pkgconfig
+cat > "$SRCDIR"/.pkgconfig/libyuv.pc << 'EOF'
+prefix=/usr
+libdir=${prefix}/lib
+includedir=${prefix}/include
+
+Name: libyuv
+Description: YUV scaling and conversion library
+Version: 0.0
+Libs: -L${libdir} -lyuv
+Cflags: -I${includedir}
+EOF
+export PKG_CONFIG_PATH="$SRCDIR/.pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+export SODIUM_USE_PKG_CONFIG=1
+# Override the vendored feature enabled by upstream on Linux.
+export OPENSSL_NO_VENDOR=1
+
+abinfo "Installing cargo-expand $CARGO_EXPAND_VERSION ..."
+mkdir -pv "$SRCDIR"/.frb-tools
+cargo install cargo-expand \
+    --version "$CARGO_EXPAND_VERSION" \
+    --locked --verbose \
+    --target-dir "$SRCDIR"/.frb-tools/target \
+    --root "$SRCDIR"/.frb-tools
+abinfo "Installing flutter_rust_bridge_codegen $FRB_VERSION ..."
+cargo install flutter_rust_bridge_codegen \
+    --version "$FRB_VERSION" \
+    --features uuid \
+    --locked --verbose \
+    --target-dir "$SRCDIR"/.frb-tools/target \
+    --root "$SRCDIR"/.frb-tools
+export PATH="$SRCDIR/.frb-tools/bin:$HOME/fvm/default/bin:$PATH"
+
+abinfo "Fetching Flutter dependencies ..."
+pushd "$SRCDIR"/flutter
+fvm flutter pub get --enforce-lockfile --verbose
+popd
+
+abinfo "Generating flutter_rust_bridge bindings ..."
+pushd "$SRCDIR"
+# FIXME: ffigen cannot find stdbool.h without Clang's resource headers.
+CPATH="$(clang -print-resource-dir)/include${CPATH:+:$CPATH}" \
+    "$SRCDIR"/.frb-tools/bin/flutter_rust_bridge_codegen \
+    --rust-input ./src/flutter_ffi.rs \
+    --dart-output ./flutter/lib/generated_bridge.dart \
+    --c-output ./flutter/macos/Runner/bridge_generated.h
+popd
