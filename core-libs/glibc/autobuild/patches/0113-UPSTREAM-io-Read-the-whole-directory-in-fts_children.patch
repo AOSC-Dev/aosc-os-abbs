@@ -1,0 +1,177 @@
+From 778c2b957a9e8c903f03005eceaa21653ee6ef74 Mon Sep 17 00:00:00 2001
+From: Adhemerval Zanella <adhemerval.zanella@linaro.org>
+Date: Fri, 18 Dec 2026 15:11:47 -0300
+Subject: [PATCH 113/118] UPSTREAM: io: Read the whole directory in
+ fts_children without a comparison function
+
+Without a comparison function, the fts implementation imported from
+gnulib in glibc 2.44 reads a directory in batches of
+FTS_MAX_READDIR_ENTRIES (100000) entries, and leaves the directory
+stream open for fts_read to resume later.  The fts_build does the same
+for fts_children, so on a larger directory fts_children returns only the
+first 100000 entries.
+
+The FTS_NAMEONLY makes it worse, where fts_read discards the list of
+names and resumes the open directory stream, without changing into the
+directory first, so it skips the first 100000 entries.
+
+Make fts_build read the whole directory for fts_children, as it does
+with a comparison function (the glibc 2.43 always read the whole
+directory).
+
+The test uses hard links where the file system allows them, to save
+inodes.
+
+Checked on x86_64-linux-gnu and i686-linux-gnu.
+Reviewed-by: Collin Funk <collin.funk1@gmail.com>
+
+(cherry picked from commit 9871f733e950f907fedd3d60b17e3370a5a3620f)
+---
+ io/Makefile                 |   1 +
+ io/fts-common.c             |   7 ++-
+ io/tst-fts-children-large.c | 103 ++++++++++++++++++++++++++++++++++++
+ 3 files changed, 109 insertions(+), 2 deletions(-)
+ create mode 100644 io/tst-fts-children-large.c
+
+diff --git a/io/Makefile b/io/Makefile
+index 6cd6ff1a93..75782f289f 100644
+--- a/io/Makefile
++++ b/io/Makefile
+@@ -201,6 +201,7 @@ tests := \
+   tst-fts-bz34782 \
+   tst-fts-bz34782-root \
+   tst-fts-bz35172 \
++  tst-fts-children-large \
+   tst-fts-cwdfd-follow \
+   tst-fts-follow \
+   tst-fts-lfs \
+diff --git a/io/fts-common.c b/io/fts-common.c
+index 6ad4735eae..ed6a6db8ef 100644
+--- a/io/fts-common.c
++++ b/io/fts-common.c
+@@ -1463,8 +1463,11 @@ fts_build (register FTSOBJ *sp, int type)
+            choice: we must read all entries into memory before calling that
+            function.  But when no such function is specified, we can read
+            entries in batches that are large enough to help us with inode-
+-           sorting, yet not so large that we risk exhausting memory.  */
+-        size_t max_entries = sp->fts_compar ? SIZE_MAX : FTS_MAX_READDIR_ENTRIES;
++           sorting, yet not so large that we risk exhausting memory.
++           fts_children has no choice either, since it returns the whole
++           list to the application.  */
++        size_t max_entries = (sp->fts_compar != NULL || type != BREAD
++                              ? SIZE_MAX : FTS_MAX_READDIR_ENTRIES);
+ 
+         /*
+          * If we're going to need to stat anything or we want to descend
+diff --git a/io/tst-fts-children-large.c b/io/tst-fts-children-large.c
+new file mode 100644
+index 0000000000..e3ef91b95e
+--- /dev/null
++++ b/io/tst-fts-children-large.c
+@@ -0,0 +1,103 @@
++/* Check fts_children on a directory with many entries.
++   Copyright (C) 2026 Free Software Foundation, Inc.
++   This file is part of the GNU C Library.
++
++   The GNU C Library is free software; you can redistribute it and/or
++   modify it under the terms of the GNU Lesser General Public
++   License as published by the Free Software Foundation; either
++   version 2.1 of the License, or (at your option) any later version.
++
++   The GNU C Library is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++   Lesser General Public License for more details.
++
++   You should have received a copy of the GNU Lesser General Public
++   License along with the GNU C Library; if not, see
++   <https://www.gnu.org/licenses/>.  */
++
++#include <errno.h>
++#include <fcntl.h>
++#include <fts.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <support/check.h>
++#include <support/support.h>
++#include <support/temp_file.h>
++#include <support/xunistd.h>
++
++/* Without a comparison function, fts_read reads a directory in batches
++   of 100000 entries.  */
++enum { entries = 100001 };
++
++static void
++do_prepare (int argc, char **argv)
++{
++  char *tempdir = support_create_temp_directory ("tst-fts-children-large-");
++  xchdir (tempdir);
++  free (tempdir);
++
++  xmkdir ("dir", 0700);
++  add_temp_file ("dir");
++  char target[sizeof "dir/000000"] = "";
++  for (int i = 0; i < entries; i++)
++    {
++      char name[sizeof target];
++      snprintf (name, sizeof name, "dir/%06d", i);
++      /* Hard links are faster to create and save inodes on disk file
++	 systems.  Use a new file if no more links are allowed.  */
++      if (target[0] == '\0' || link (target, name) != 0)
++	{
++	  if (target[0] != '\0' && errno != EMLINK)
++	    FAIL_EXIT1 ("link (\"%s\", \"%s\"): %m", target, name);
++	  xclose (xopen (name, O_WRONLY | O_CREAT | O_EXCL, 0600));
++	  strcpy (target, name);
++	}
++      add_temp_file (name);
++    }
++}
++#define PREPARE do_prepare
++
++static void
++check_walk (int instr)
++{
++  printf ("info: instr=%#x\n", instr);
++
++  /* Only the number of entries matters.  */
++  char *paths[] = { (char *) "dir", NULL };
++  FTS *fts = fts_open (paths, FTS_PHYSICAL | FTS_NOSTAT, NULL);
++  TEST_VERIFY_EXIT (fts != NULL);
++  FTSENT *ent = fts_read (fts);
++  TEST_VERIFY_EXIT (ent != NULL);
++  TEST_COMPARE (ent->fts_info, FTS_D);
++
++  int n = 0;
++  for (ent = fts_children (fts, instr); ent != NULL; ent = ent->fts_link)
++    n++;
++  TEST_COMPARE (n, entries);
++
++  /* fts_read must still visit all the entries, after it discards the
++     list of names for FTS_NAMEONLY.  */
++  n = 0;
++  while ((ent = fts_read (fts)) != NULL)
++    if (ent->fts_level == 1)
++      n++;
++  TEST_COMPARE (errno, 0);
++  TEST_COMPARE (n, entries);
++  TEST_COMPARE (fts_close (fts), 0);
++}
++
++static int
++do_test (void)
++{
++  check_walk (0);
++  check_walk (FTS_NAMEONLY);
++
++  return 0;
++}
++
++/* The removal of the files also counts toward the timeout.  */
++#define TIMEOUT 100
++#include <support/test-driver.c>
+-- 
+2.98.0
+

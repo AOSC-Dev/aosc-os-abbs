@@ -1,0 +1,266 @@
+From 5921a6ff9ed468e8026603fad913861ce375ae78 Mon Sep 17 00:00:00 2001
+From: Yuvraj Opawat <opawatyuvraj@gmail.com>
+Date: Tue, 10 Nov 2026 19:04:28 +0530
+Subject: [PATCH 105/118] UPSTREAM: posix: Fix check_matching return value on
+ allocation failure (bug 34949)
+
+check_matching returns the match position as an Idx; its documented
+protocol is -1 for no match and -2 for an internal error.  However,
+if the pattern contains a backreference (dfa->nbackref > 0) and an
+allocation failure occurs in check_subexp_matching_top or
+transit_state_bkref in the initialization block of check_matching,
+the raw reg_errcode_t value (REG_ESPACE = 12) is returned instead of
+-2.
+
+re_search_internal only guards against -2, so 12 passes the check and
+is treated as a real match position: mctx.state_log[12] is read from
+a slot that was never written (state_log is allocated with re_malloc
+and filled only up to the highest index actually visited), and the
+resulting NULL or uninitialized state pointer is dereferenced in
+check_halt_state_context, causing a segmentation fault under memory
+allocation failure.  This is reproducible, for example, with the
+pattern "\(a\)*\1" and an interposed malloc made to fail at the
+allocation of re_sub_match_top_t in match_ctx_add_subtop.
+
+Replace the two "return err;" statements with "return -2;", matching
+every other error path in check_matching and restoring the documented
+return protocol.
+
+Add bug-regex40 which forks a child for each of the first 64
+allocations performed by regexec on the backreference pattern
+"\(a\)*\1" with an empty subject string, makes exactly that
+allocation fail via an in-process malloc/calloc/realloc interposer
+(no LD_PRELOAD), and verifies that every child exits normally instead
+of crashing and that the injected failures are actually exercised
+(regexec surfaces allocation failures as REG_NOMATCH through its
+return value).
+
+Checked on x86_64-linux-gnu.
+
+Signed-off-by: Yuvraj Opawat <opawatyuvraj@gmail.com>
+Reviewed-by: Adhemerval Zanella  <adhemerval.zanella@linaro.org>
+(cherry picked from commit e60a3aa4dc7ca30ce621e2898a2eb16630405419)
+---
+ NEWS                |   3 +
+ posix/Makefile      |   1 +
+ posix/bug-regex40.c | 161 ++++++++++++++++++++++++++++++++++++++++++++
+ posix/regexec.c     |   4 +-
+ 4 files changed, 167 insertions(+), 2 deletions(-)
+ create mode 100644 posix/bug-regex40.c
+
+diff --git a/NEWS b/NEWS
+index 85358a931b..93078ba4e2 100644
+--- a/NEWS
++++ b/NEWS
+@@ -93,6 +93,9 @@ The following bugs are resolved with this release:
+   [34940] math: Bug in SVE log1pf special case
+   [34946] math: AArch64: libmvec archive member collisions break
+     incremental builds
++  [34949] regex: check_matching() returns reg_errcode_t as a match
++    position on allocation failure with backreference patterns, causing
++    NULL/uninitialized deref in check_halt_state_context (SIGSEGV)
+   [34966] dynamic-link: Static dlopen fail in elf/tst-ptrguard-static-
+     dlopen
+   [34989] stdio: stdio: Wide scanf %s and %[ write an extra null byte
+diff --git a/posix/Makefile b/posix/Makefile
+index d31bcabf5a..8c98512fcf 100644
+--- a/posix/Makefile
++++ b/posix/Makefile
+@@ -243,6 +243,7 @@ tests := \
+   bug-regex37 \
+   bug-regex38 \
+   bug-regex39 \
++  bug-regex40 \
+   regexbug1 \
+   runptests \
+   runtests \
+diff --git a/posix/bug-regex40.c b/posix/bug-regex40.c
+new file mode 100644
+index 0000000000..a748091534
+--- /dev/null
++++ b/posix/bug-regex40.c
+@@ -0,0 +1,161 @@
++/* Test that allocation failures during regexec are reported cleanly
++   with a backreference pattern (BZ #34949).
++   Copyright The GNU Toolchain Authors.
++   This file is part of the GNU C Library.
++
++   The GNU C Library is free software; you can redistribute it and/or
++   modify it under the terms of the GNU Lesser General Public
++   License as published by the Free Software Foundation; either
++   version 2.1 of the License, or (at your option) any later version.
++
++   The GNU C Library is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++   Lesser General Public License for more details.
++
++   You should have received a copy of the GNU Lesser General Public
++   License along with the GNU C Library; if not, see
++   <https://www.gnu.org/licenses/>.  */
++
++/* With a backreference in the pattern, check_matching returned the
++   REG_ESPACE error code instead of -2 when an allocation failed in its
++   initialization block, and re_search_internal used it as a match
++   position.  This test runs regexec once for each allocation it
++   performs, failing that allocation, in a subprocess so that a crash
++   is reported as a test failure.  The subject is empty, so the group
++   is never closed and the injected failures stay in the initialization
++   block of check_matching.  */
++
++#include <errno.h>
++#include <regex.h>
++#include <stdbool.h>
++#include <stdio.h>
++#include <support/check.h>
++#include <support/namespace.h>
++#include <support/support.h>
++
++/* Data structure allocated via MAP_SHARED, so that writes from the
++   subprocess are visible.  */
++struct shared_data
++{
++  /* Number of tracked allocations performed so far.  */
++  volatile unsigned int allocation_count;
++
++  /* If this number is reached, one allocation fails.  */
++  volatile unsigned int failing_allocation;
++};
++
++/* Allocation count in shared mapping.  */
++static struct shared_data *shared;
++
++/* Returns true if a failure should be injected for this allocation.  */
++static bool
++fail_this_allocation (void)
++{
++  if (shared != NULL)
++    {
++      unsigned int count = shared->allocation_count;
++      shared->allocation_count = count + 1;
++      return count == shared->failing_allocation;
++    }
++  else
++    return false;
++}
++
++/* Failure-injecting wrappers for allocation functions used by glibc.  */
++
++void *
++malloc (size_t size)
++{
++  if (fail_this_allocation ())
++    {
++      errno = ENOMEM;
++      return NULL;
++    }
++  extern __typeof (malloc) __libc_malloc;
++  return __libc_malloc (size);
++}
++
++void *
++calloc (size_t a, size_t b)
++{
++  if (fail_this_allocation ())
++    {
++      errno = ENOMEM;
++      return NULL;
++    }
++  extern __typeof (calloc) __libc_calloc;
++  return __libc_calloc (a, b);
++}
++
++void *
++realloc (void *ptr, size_t size)
++{
++  if (fail_this_allocation ())
++    {
++      errno = ENOMEM;
++      return NULL;
++    }
++  extern __typeof (realloc) __libc_realloc;
++  return __libc_realloc (ptr, size);
++}
++
++static regex_t preg;
++
++/* No-op subprocess to verify that support_isolate_in_subprocess does
++   not perform any heap allocations.  */
++static void
++no_op (void *ignored)
++{
++}
++
++/* Run regexec in a subprocess.  The pattern does not match the empty
++   subject, and regexec also reports an allocation failure as
++   REG_NOMATCH.  */
++static void
++test_in_subprocess (void *ignored)
++{
++  TEST_COMPARE (regexec (&preg, "", 0, NULL, 0), REG_NOMATCH);
++}
++
++static int
++do_test (void)
++{
++  TEST_COMPARE (regcomp (&preg, "\\(a\\)*\\1", 0), 0);
++
++  shared = support_shared_allocate (sizeof (*shared));
++
++  /* Disable fault injection.  */
++  shared->failing_allocation = ~0U;
++
++  support_isolate_in_subprocess (no_op, NULL);
++  TEST_COMPARE (shared->allocation_count, 0);
++
++  shared->allocation_count = 0;
++  support_isolate_in_subprocess (test_in_subprocess, NULL);
++
++  /* The number of allocations in the successful case, plus some
++     slack.  Once the number of expected allocations is exceeded,
++     injecting further failures does not make a difference.  */
++  unsigned int maximum_allocation_count = shared->allocation_count;
++  printf ("info: regexec performs %u allocations\n",
++	  maximum_allocation_count);
++  TEST_VERIFY (maximum_allocation_count > 0);
++  maximum_allocation_count += 10;
++
++  for (unsigned int inject_at = 0; inject_at <= maximum_allocation_count;
++       ++inject_at)
++    {
++      shared->allocation_count = 0;
++      shared->failing_allocation = inject_at;
++      support_isolate_in_subprocess (test_in_subprocess, NULL);
++    }
++
++  support_shared_free (shared);
++  shared = NULL;
++  regfree (&preg);
++
++  return 0;
++}
++
++#include <support/test-driver.c>
+diff --git a/posix/regexec.c b/posix/regexec.c
+index af71fb88ca..50063ac48f 100644
+--- a/posix/regexec.c
++++ b/posix/regexec.c
+@@ -1077,13 +1077,13 @@ check_matching (re_match_context_t *mctx, bool fl_longest_match,
+ 	  at_init_state = false;
+ 	  err = check_subexp_matching_top (mctx, &cur_state->nodes, 0);
+ 	  if (__glibc_unlikely (err != REG_NOERROR))
+-	    return err;
++	    return -2;
+ 
+ 	  if (cur_state->has_backref)
+ 	    {
+ 	      err = transit_state_bkref (mctx, &cur_state->nodes);
+ 	      if (__glibc_unlikely (err != REG_NOERROR))
+-		return err;
++		return -2;
+ 	    }
+ 	}
+     }
+-- 
+2.98.0
+
