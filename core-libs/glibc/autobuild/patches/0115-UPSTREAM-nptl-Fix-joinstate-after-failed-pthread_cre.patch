@@ -1,0 +1,719 @@
+From ff37040dd2f8f11a5bcea57679faa4dffd118186 Mon Sep 17 00:00:00 2001
+From: Adhemerval Zanella <adhemerval.zanella@linaro.org>
+Date: Sat, 12 Dec 2026 11:29:45 -0600
+Subject: [PATCH 115/118] UPSTREAM: nptl: Fix joinstate after failed
+ pthread_create and fork (BZ 35075)
+
+Since 5da15b15ada, pthread_join and the stack cache use pd->joinstate,
+but three places still only handle pd->tid:
+
+  - If clone fails in pthread_create, the stack is cached as JOINABLE or
+    DETACHED, so it is never reused or freed.
+  - reclaim_stacks in the fork child only clears tid, so the stacks of
+    the parent's other threads are never reused or freed.
+  - _Fork leaves tid as the address the kernel clears in the child, so
+    a pthread_join on the forking thread never returns.
+
+Set joinstate to THREAD_STATE_EXITED in the first two cases, and call
+set_tid_address on joinstate in the fork child.
+
+In the fork child, also mark the TCBs of the reclaimed stacks as freed,
+so a pthread_detach or pthread_join on the parent's threads does not
+queue their stacks in the cache a second time.
+
+The same commit also weakened the synchronization in two places:
+
+  - The pthread_create waits for a thread whose setup failed with a
+    relaxed load of joinstate, where it used an acquire load of tid
+    before.
+  - The __libc_start_call_main sets THREAD_STATE_EXITED before the
+    initial thread exits.  A joiner can then free its TLS while it
+    still runs, and it may call exit (0) as the last thread on that
+    freed TLS.
+
+Use an acquire load, and remove the early store, along with its futex
+wake and signal block, so that the kernel sets THREAD_STATE_EXITED when
+the thread exits (as in 2.42).  The THREAD_STATE_JOINABLE store after a
+setup failure is no longer needed either, since pthread_create waits
+for THREAD_STATE_EXITED.
+
+The tst-fork-join-2 test was written by Florian Weimer.
+
+Checked on x86_64-linux-gnu, aarch64-linux-gnu, and i686-linux-gnu.
+
+Reported-by: Ramses de Norre <ramses@anthropic.com>
+Reviewed-by: Florian Weimer <fweimer@redhat.com>
+(cherry picked from commit 02bc964288d1b0c1cbc13e97e3f5e55443b2f3da)
+---
+ NEWS                                 |   2 +
+ nptl/Makefile                        |   9 ++
+ nptl/pthread_create.c                |  19 +++--
+ nptl/tst-fork-detach-join.c          | 106 +++++++++++++++++++++++
+ nptl/tst-fork-join-2.c               |  65 ++++++++++++++
+ nptl/tst-fork-join.c                 |  66 +++++++++++++++
+ nptl/tst-fork-stack-reuse.c          | 105 +++++++++++++++++++++++
+ nptl/tst-pthread-create-fail-stack.c | 121 +++++++++++++++++++++++++++
+ sysdeps/nptl/_Fork.c                 |   7 ++
+ sysdeps/nptl/fork.h                  |   9 ++
+ sysdeps/nptl/libc_start_call_main.h  |   9 --
+ 11 files changed, 500 insertions(+), 18 deletions(-)
+ create mode 100644 nptl/tst-fork-detach-join.c
+ create mode 100644 nptl/tst-fork-join-2.c
+ create mode 100644 nptl/tst-fork-join.c
+ create mode 100644 nptl/tst-fork-stack-reuse.c
+ create mode 100644 nptl/tst-pthread-create-fail-stack.c
+
+diff --git a/NEWS b/NEWS
+index eacffdd0a4..8753527d95 100644
+--- a/NEWS
++++ b/NEWS
+@@ -109,6 +109,8 @@ The following bugs are resolved with this release:
+   [35052] math: erfc raises spurious underflow
+   [35053] math: math: lgammaf@GLIBC_2.23 writes to signgam since 2.43
+   [35054] nptl: sem_open enables cancelation
++  [35075] nptl: stack leak after failed pthread_create and pthread_join
++    hangs after fork
+   [35092] localedata: wcrtomb() in CP1255 and CP1258 locales writes 2
+     bytes, exceeding MB_CUR_MAX==1
+   [35136] regex: double free after partial realloc failure in
+diff --git a/nptl/Makefile b/nptl/Makefile
+index 1481517e79..abfe7b3738 100644
+--- a/nptl/Makefile
++++ b/nptl/Makefile
+@@ -287,6 +287,10 @@ tests = \
+   tst-dlsym1 \
+   tst-exec4 \
+   tst-exec5 \
++  tst-fork-detach-join \
++  tst-fork-join \
++  tst-fork-join-2 \
++  tst-fork-stack-reuse \
+   tst-guard1 \
+   tst-initializers1 \
+   tst-initializers1-c11 \
+@@ -316,6 +320,7 @@ tests = \
+   tst-pthread-attr-affinity \
+   tst-pthread-attr-affinity-fail \
+   tst-pthread-attr-sigmask \
++  tst-pthread-create-fail-stack \
+   tst-pthread-defaultattr-free \
+   tst-pthread-gdb-attach \
+   tst-pthread-gdb-attach-static \
+@@ -635,6 +640,10 @@ CFLAGS-tst-initializers1-gnu11.c += $(CFLAGS-tst-initializers1-<)
+ tst-cancel7-ARGS = --command "exec $(host-test-program-cmd)"
+ tst-cancelx7-ARGS = $(tst-cancel7-ARGS)
+ 
++tst-fork-detach-join-TUNABLES = glibc.pthread.stack_cache_size=0
++tst-fork-stack-reuse-TUNABLES = glibc.pthread.stack_cache_size=0
++tst-pthread-create-fail-stack-TUNABLES = glibc.pthread.stack_cache_size=0
++
+ tst-stack3-ENV = MALLOC_TRACE=$(objpfx)tst-stack3.mtrace \
+ 		 LD_PRELOAD=$(common-objpfx)/malloc/libc_malloc_debug.so
+ $(objpfx)tst-stack3-mem.out: $(objpfx)tst-stack3.out
+diff --git a/nptl/pthread_create.c b/nptl/pthread_create.c
+index fcb06c68c7..df5db93e52 100644
+--- a/nptl/pthread_create.c
++++ b/nptl/pthread_create.c
+@@ -350,19 +350,15 @@ start_thread (void *arg)
+       /* Get the lock the parent locked to force synchronization.  */
+       lll_lock (pd->lock, LLL_PRIVATE);
+ 
+-      /* We have ownership of PD now, for detached threads with setup failure
+-	 we set it as joinable so the creating thread could synchronous join
+-         and free any resource prior return to the pthread_create caller.  */
++      /* We have ownership of PD now.  */
+       setup_failed = pd->setup_failed == 1;
+-      if (setup_failed)
+-	pd->joinstate = THREAD_STATE_JOINABLE;
+ 
+       /* And give it up right away.  */
+       lll_unlock (pd->lock, LLL_PRIVATE);
+ 
+       if (setup_failed)
+-	/* No need to clear the tid here, pthread_create() will join the
+-	   thread prior returning to caller.  */
++	/* pthread_create waits for the kernel to set 'joinstate' to
++	   THREAD_STATE_EXITED when this thread exits, and then frees PD.  */
+ 	goto out;
+     }
+ 
+@@ -879,11 +875,16 @@ __pthread_create_2_1 (pthread_t *newthread, const pthread_attr_t *attr,
+ 	  /* Similar to pthread_join, but since thread creation has failed at
+ 	     startup there is no need to handle all the steps.  */
+ 	  unsigned int state;
+-	  while ((state = atomic_load_relaxed (&pd->joinstate))
+-                 != THREAD_STATE_EXITED)
++	  while ((state = atomic_load_acquire (&pd->joinstate))
++		 != THREAD_STATE_EXITED)
+ 	    __futex_abstimed_wait64 (&pd->joinstate, state, 0, NULL,
+ 				     LLL_SHARED);
+         }
++      else
++	/* State (d) where the clone call failed, and the kernel will never
++	   clear 'joinstate'.  Mark the thread as exited, otherwise the stack
++	   cache treats the stack as in use and never reuses or frees it.  */
++	pd->joinstate = THREAD_STATE_EXITED;
+ 
+       /* State (c) or (d) and we have ownership of PD (see CONCURRENCY
+ 	 NOTES above).  */
+diff --git a/nptl/tst-fork-detach-join.c b/nptl/tst-fork-detach-join.c
+new file mode 100644
+index 0000000000..66416cc0cc
+--- /dev/null
++++ b/nptl/tst-fork-detach-join.c
+@@ -0,0 +1,106 @@
++/* Check pthread_detach and pthread_join on the parent's threads in the
++   child of fork.
++   Copyright (C) 2026 Free Software Foundation, Inc.
++   This file is part of the GNU C Library.
++
++   The GNU C Library is free software; you can redistribute it and/or
++   modify it under the terms of the GNU Lesser General Public
++   License as published by the Free Software Foundation; either
++   version 2.1 of the License, or (at your option) any later version.
++
++   The GNU C Library is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++   Lesser General Public License for more details.
++
++   You should have received a copy of the GNU Lesser General Public
++   License along with the GNU C Library; if not, see
++   <https://www.gnu.org/licenses/>.  */
++
++#include <pthread.h>
++#include <stdbool.h>
++#include <stdio.h>
++#include <sys/wait.h>
++#include <unistd.h>
++#include <support/check.h>
++#include <support/support.h>
++#include <support/xthread.h>
++#include <support/xunistd.h>
++
++enum { nthreads = 4 };
++
++static pthread_barrier_t barrier;
++
++static void *
++blocker (void *closure)
++{
++  /* Wait until the main thread has forked.  */
++  xpthread_barrier_wait (&barrier);
++  return closure;
++}
++
++static void *
++noop (void *closure)
++{
++  return closure;
++}
++
++static void
++do_one_test (bool running, bool join)
++{
++  printf ("info: %s threads, %s\n", running ? "running" : "exited",
++	  join ? "pthread_join" : "pthread_detach");
++
++  pthread_t threads[nthreads];
++  for (int i = 0; i < nthreads; i++)
++    threads[i] = xpthread_create (NULL, running ? blocker : noop, NULL);
++  if (!running)
++    /* The threads are joinable, so their stacks stay in use after they
++       exit.  */
++    support_wait_for_thread_exit ();
++
++  pid_t pid = xfork ();
++  if (pid == 0)
++    {
++      /* The threads do not exist in the child, and fork moved their stacks to
++	 the stack cache.  Although calling pthread_detach or pthread_join on
++	 them is undefined, some programs rely on it working.  The stack cache
++	 size is 0 (see Makefile), so a call that queued a stack again would
++	 unmap the stacks of the threads that follow.  */
++      for (int i = 0; i < nthreads; i++)
++	if (join)
++	  xpthread_join (threads[i]);
++	else
++	  TEST_COMPARE (pthread_detach (threads[i]), 0);
++
++      /* Check that the stack cache is still usable.  */
++      xpthread_join (xpthread_create (NULL, noop, NULL));
++      _exit (0);
++    }
++
++  int status;
++  xwaitpid (pid, &status, 0);
++  TEST_VERIFY (WIFEXITED (status));
++  TEST_COMPARE (WEXITSTATUS (status), 0);
++
++  if (running)
++    xpthread_barrier_wait (&barrier);
++  for (int i = 0; i < nthreads; i++)
++    xpthread_join (threads[i]);
++}
++
++static int
++do_test (void)
++{
++  xpthread_barrier_init (&barrier, NULL, nthreads + 1);
++
++  for (int running = 0; running < 2; running++)
++    for (int join = 0; join < 2; join++)
++      do_one_test (running, join);
++
++  xpthread_barrier_destroy (&barrier);
++
++  return 0;
++}
++
++#include <support/test-driver.c>
+diff --git a/nptl/tst-fork-join-2.c b/nptl/tst-fork-join-2.c
+new file mode 100644
+index 0000000000..bd524563bd
+--- /dev/null
++++ b/nptl/tst-fork-join-2.c
+@@ -0,0 +1,65 @@
++/* Check that the forking thread can be joined after a single-threaded fork.
++   Copyright (C) 2026 Free Software Foundation, Inc.
++   This file is part of the GNU C Library.
++
++   The GNU C Library is free software; you can redistribute it and/or
++   modify it under the terms of the GNU Lesser General Public
++   License as published by the Free Software Foundation; either
++   version 2.1 of the License, or (at your option) any later version.
++
++   The GNU C Library is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++   Lesser General Public License for more details.
++
++   You should have received a copy of the GNU Lesser General Public
++   License along with the GNU C Library; if not, see
++   <https://www.gnu.org/licenses/>.  */
++
++#include <pthread.h>
++#include <sys/wait.h>
++#include <support/check.h>
++#include <support/xthread.h>
++#include <support/xunistd.h>
++
++static pthread_t main_thread;
++static pthread_t forker_thread;
++
++static void *
++joiner (void *ignored)
++{
++  TEST_VERIFY (xpthread_join (forker_thread) == &forker_thread);
++  return NULL;
++}
++
++static void *
++forker (void *ignored)
++{
++  forker_thread = pthread_self ();
++  TEST_VERIFY (xpthread_join (main_thread) == &main_thread);
++  /* The process is now single-threaded.  */
++  pid_t pid = xfork ();
++  if (pid == 0)
++    {
++      /* After single-threaded fork, calling pthread_create is defined
++	 according to POSIX.  */
++      xpthread_create (NULL, joiner, NULL);
++      pthread_exit (&forker_thread);
++    }
++  int status;
++  TEST_COMPARE (xwaitpid (pid, &status, 0), pid);
++  TEST_VERIFY (WIFEXITED (status));
++  TEST_COMPARE (WEXITSTATUS (status), 0);
++  return NULL;
++}
++
++static int
++do_test (void)
++{
++  main_thread = pthread_self ();
++  xpthread_create (NULL, forker, NULL);
++  pthread_exit (&main_thread);
++  return 0;
++}
++
++#include <support/test-driver.c>
+diff --git a/nptl/tst-fork-join.c b/nptl/tst-fork-join.c
+new file mode 100644
+index 0000000000..ff7d518ec9
+--- /dev/null
++++ b/nptl/tst-fork-join.c
+@@ -0,0 +1,66 @@
++/* Check that the forking thread can be joined in the child of fork.
++   Copyright (C) 2026 Free Software Foundation, Inc.
++   This file is part of the GNU C Library.
++
++   The GNU C Library is free software; you can redistribute it and/or
++   modify it under the terms of the GNU Lesser General Public
++   License as published by the Free Software Foundation; either
++   version 2.1 of the License, or (at your option) any later version.
++
++   The GNU C Library is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++   Lesser General Public License for more details.
++
++   You should have received a copy of the GNU Lesser General Public
++   License along with the GNU C Library; if not, see
++   <https://www.gnu.org/licenses/>.  */
++
++#include <pthread.h>
++#include <stdlib.h>
++#include <sys/wait.h>
++#include <support/check.h>
++#include <support/xthread.h>
++#include <support/xunistd.h>
++
++static pthread_t forker;
++
++static void *
++joiner (void *closure)
++{
++  void *ret = xpthread_join (forker);
++  TEST_VERIFY (ret == closure);
++  exit (0);
++}
++
++static void *
++forker_thread (void *closure)
++{
++  pid_t pid = xfork ();
++  if (pid == 0)
++    {
++      /* Fork from a thread other than the main one.  In a previous
++	 implementation, __libc_start_call_main set 'joinstate' itself when
++	 the main thread called pthread_exit, so a join on the main thread
++	 did not depend on the kernel and would not trigger the bug.  */
++      forker = pthread_self ();
++      xpthread_create (NULL, joiner, closure);
++      return closure;
++    }
++
++  int status;
++  xwaitpid (pid, &status, 0);
++  TEST_VERIFY (WIFEXITED (status));
++  TEST_COMPARE (WEXITSTATUS (status), 0);
++  return NULL;
++}
++
++static int
++do_test (void)
++{
++  int value;
++  xpthread_join (xpthread_create (NULL, forker_thread, &value));
++  return 0;
++}
++
++#include <support/test-driver.c>
+diff --git a/nptl/tst-fork-stack-reuse.c b/nptl/tst-fork-stack-reuse.c
+new file mode 100644
+index 0000000000..62754e014b
+--- /dev/null
++++ b/nptl/tst-fork-stack-reuse.c
+@@ -0,0 +1,105 @@
++/* Check that the child of fork frees the stacks of the other threads.
++   Copyright (C) 2026 Free Software Foundation, Inc.
++   This file is part of the GNU C Library.
++
++   The GNU C Library is free software; you can redistribute it and/or
++   modify it under the terms of the GNU Lesser General Public
++   License as published by the Free Software Foundation; either
++   version 2.1 of the License, or (at your option) any later version.
++
++   The GNU C Library is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++   Lesser General Public License for more details.
++
++   You should have received a copy of the GNU Lesser General Public
++   License along with the GNU C Library; if not, see
++   <https://www.gnu.org/licenses/>.  */
++
++#include <errno.h>
++#include <pthread.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <sys/mman.h>
++#include <sys/wait.h>
++#include <unistd.h>
++#include <support/check.h>
++#include <support/xthread.h>
++#include <support/xunistd.h>
++
++static pthread_barrier_t barrier;
++
++/* The address of an object on the stack of the blocker thread.  */
++static void *blocker_object;
++
++static void *
++blocker (void *closure)
++{
++  char object;
++  blocker_object = &object;
++  /* Signal that the thread is running.  */
++  xpthread_barrier_wait (&barrier);
++  /* Wait until the main thread has forked.  */
++  xpthread_barrier_wait (&barrier);
++  return NULL;
++}
++
++static void *
++noop (void *closure)
++{
++  return NULL;
++}
++
++static bool
++page_mapped (void *page, size_t pagesize)
++{
++  void *p = mmap (page, pagesize, PROT_NONE,
++		  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
++  if (p == MAP_FAILED)
++    {
++      TEST_COMPARE (errno, EEXIST);
++      return true;
++    }
++  xmunmap (p, pagesize);
++  /* Kernels without MAP_FIXED_NOREPLACE take PAGE as a hint and map
++     elsewhere if it is in use.  */
++  return p != page;
++}
++
++static int
++do_test (void)
++{
++  xpthread_barrier_init (&barrier, NULL, 2);
++  pthread_t thr = xpthread_create (NULL, blocker, NULL);
++  xpthread_barrier_wait (&barrier);
++
++  /* The page of an object on the stack of THR, which works for either
++     direction of stack growth.  */
++  uintptr_t pagesize = sysconf (_SC_PAGESIZE);
++  void *page = (void *) ((uintptr_t) blocker_object & -pagesize);
++  TEST_VERIFY_EXIT (page_mapped (page, pagesize));
++
++  pid_t pid = xfork ();
++  if (pid == 0)
++    {
++      /* THR does not exist in the child, so its stack is unused.  The
++	 stack cache size is 0 (see Makefile), so releasing the stack of
++	 a new thread also returns the stack of THR to the kernel.  */
++      xpthread_join (xpthread_create (NULL, noop, NULL));
++      TEST_VERIFY (!page_mapped (page, pagesize));
++      _exit (0);
++    }
++
++  int status;
++  xwaitpid (pid, &status, 0);
++  TEST_VERIFY (WIFEXITED (status));
++  TEST_COMPARE (WEXITSTATUS (status), 0);
++
++  xpthread_barrier_wait (&barrier);
++  xpthread_join (thr);
++  xpthread_barrier_destroy (&barrier);
++
++  return 0;
++}
++
++#include <support/test-driver.c>
+diff --git a/nptl/tst-pthread-create-fail-stack.c b/nptl/tst-pthread-create-fail-stack.c
+new file mode 100644
+index 0000000000..00ef46d434
+--- /dev/null
++++ b/nptl/tst-pthread-create-fail-stack.c
+@@ -0,0 +1,121 @@
++/* Check that the stack of a failed pthread_create is freed.
++   Copyright (C) 2026 Free Software Foundation, Inc.
++   This file is part of the GNU C Library.
++
++   The GNU C Library is free software; you can redistribute it and/or
++   modify it under the terms of the GNU Lesser General Public
++   License as published by the Free Software Foundation; either
++   version 2.1 of the License, or (at your option) any later version.
++
++   The GNU C Library is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++   Lesser General Public License for more details.
++
++   You should have received a copy of the GNU Lesser General Public
++   License along with the GNU C Library; if not, see
++   <https://www.gnu.org/licenses/>.  */
++
++#include <errno.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <sys/resource.h>
++#include <support/check.h>
++#include <support/support.h>
++#include <support/xstdio.h>
++#include <support/xthread.h>
++
++enum
++{
++  stack_size = 1024 * 1024,
++  attempts = 16
++};
++
++static void *
++noop (void *closure)
++{
++  return NULL;
++}
++
++/* Return the size of the address space of the process, in bytes.  Use
++   /proc/self/maps instead of /proc/self/statm, since qemu-user emulates
++   only the former for the guest process.  */
++static size_t
++mapped_size (void)
++{
++  FILE *f = xfopen ("/proc/self/maps", "r");
++  size_t total = 0;
++  char *line = NULL;
++  size_t len = 0;
++  while (xgetline (&line, &len, f) > 0)
++    {
++      size_t start, end;
++      TEST_COMPARE (sscanf (line, "%zx-%zx", &start, &end), 2);
++      total += end - start;
++    }
++  free (line);
++  xfclose (f);
++  return total;
++}
++
++static int
++do_test (void)
++{
++  support_need_proc ("Reads /proc/self/maps.");
++
++  pthread_attr_t attr;
++  xpthread_attr_init (&attr);
++  xpthread_attr_setstacksize (&attr, stack_size);
++
++  /* Do the allocations of the first thread creation and the first mapped_size
++     call before the baseline.  */
++  xpthread_join (xpthread_create (&attr, noop, NULL));
++
++  mapped_size ();
++
++  /* Make clone fail with EAGAIN.  The process count of the user is at
++     least 2 (this test and the test driver).  */
++  struct rlimit orig;
++  if (getrlimit (RLIMIT_NPROC, &orig) != 0)
++    FAIL_EXIT1 ("getrlimit (RLIMIT_NPROC): %m");
++  struct rlimit one = { .rlim_cur = 1, .rlim_max = orig.rlim_max };
++  if (setrlimit (RLIMIT_NPROC, &one) != 0)
++    FAIL_UNSUPPORTED ("setrlimit (RLIMIT_NPROC): %m");
++
++  size_t before = mapped_size ();
++  int ret = 0;
++  for (int i = 0; i < attempts; i++)
++    {
++      pthread_t thr;
++      ret = pthread_create (&thr, &attr, noop, NULL);
++      if (ret == 0)
++	{
++	  xpthread_join (thr);
++	  break;
++	}
++    }
++  size_t after = mapped_size ();
++
++  if (setrlimit (RLIMIT_NPROC, &orig) != 0)
++    FAIL_EXIT1 ("setrlimit (RLIMIT_NPROC): %m");
++
++  if (ret == 0)
++    FAIL_UNSUPPORTED ("RLIMIT_NPROC does not limit thread creation"
++		      " (privileged process?)");
++  TEST_COMPARE (ret, EAGAIN);
++
++  /* The stack cache size is 0, so each failed pthread_create must return its
++     stack to the kernel and the size should not change.  The margin of one
++     stack allows for unrelated allocations, while a single leaked stack is
++     enough to fail the test.  */
++  printf ("info: address space size before: %zu, after: %zu\n",
++	  before, after);
++  TEST_VERIFY (after < before + stack_size);
++
++  xpthread_attr_destroy (&attr);
++
++  return 0;
++}
++
++#include <support/test-driver.c>
+diff --git a/sysdeps/nptl/_Fork.c b/sysdeps/nptl/_Fork.c
+index 907b3fef87..f7bef59308 100644
+--- a/sysdeps/nptl/_Fork.c
++++ b/sysdeps/nptl/_Fork.c
+@@ -51,6 +51,13 @@ _Fork (void)
+       self->robust_head.list = &self->robust_head;
+       INTERNAL_SYSCALL_CALL (set_robust_list, &self->robust_head,
+ 			     sizeof (struct robust_list_head));
++
++      /* While arch_fork sets self->tid (CLONE_CHILD_SETTID) and also
++	 registers it as the address the kernel clears when the thread exits
++	 (CLONE_CHILD_CLEARTID), pthread_join and the stack cache use
++	 'joinstate' instead, as set up by create_thread and __tls_init_tp.  */
++      INTERNAL_SYSCALL_CALL (set_tid_address, &self->joinstate);
++
+       call_function_static_weak (__getrandom_fork_subprocess);
+     }
+ 
+diff --git a/sysdeps/nptl/fork.h b/sysdeps/nptl/fork.h
+index c09e57c5ab..a1dc7f7ef0 100644
+--- a/sysdeps/nptl/fork.h
++++ b/sysdeps/nptl/fork.h
+@@ -107,6 +107,15 @@ reclaim_stacks (void)
+ 	{
+ 	  /* This marks the stack as free.  */
+ 	  curp->tid = 0;
++	  curp->joinstate = THREAD_STATE_EXITED;
++
++	  /* The stack is moved to the cache below, so mark the TCB as freed.
++	     Otherwise a pthread_join or pthread_detach on the thread in the
++	     child calls __nptl_free_tcb, which queues the stack a second
++	     time and makes __nptl_free_stacks unmap the stacks of other
++	     threads that the child may still pass to pthread_join or
++	     pthread_detach.  */
++	  curp->cancelhandling |= TERMINATED_BITMASK;
+ 
+ 	  /* Account for the size of the stack.  */
+ 	  GL (dl_stack_cache_actsize) += curp->stackblock_size;
+diff --git a/sysdeps/nptl/libc_start_call_main.h b/sysdeps/nptl/libc_start_call_main.h
+index 4cbcfc3ffe..858e5b2d62 100644
+--- a/sysdeps/nptl/libc_start_call_main.h
++++ b/sysdeps/nptl/libc_start_call_main.h
+@@ -18,7 +18,6 @@
+ 
+ #include <atomic.h>
+ #include <pthreadP.h>
+-#include <futex-internal.h>
+ 
+ _Noreturn static void
+ __libc_start_call_main (int (*main) (int, char **, char ** MAIN_AUXVEC_DECL),
+@@ -66,14 +65,6 @@ __libc_start_call_main (int (*main) (int, char **, char ** MAIN_AUXVEC_DECL),
+       /* One less thread.  Decrement the counter.  If it is zero we
+          terminate the entire process.  */
+       result = 0;
+-
+-      /* For the case a thread is waiting for the main thread to finish.  */
+-      internal_sigset_t set;
+-      internal_signal_block_all (&set);
+-      struct pthread *self = THREAD_SELF;
+-      atomic_store_release (&self->joinstate, THREAD_STATE_EXITED);
+-      futex_wake (&self->joinstate, 1, FUTEX_SHARED);
+-
+       if (atomic_fetch_add_relaxed (&__nptl_nthreads, -1) != 1)
+         /* Not much left to do but to exit the thread, not the process.  */
+ 	while (1)
+-- 
+2.98.0
+

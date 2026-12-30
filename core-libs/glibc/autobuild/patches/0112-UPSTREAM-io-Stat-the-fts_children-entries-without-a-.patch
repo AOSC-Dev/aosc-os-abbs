@@ -1,0 +1,318 @@
+From af33b31ba7a0b5a2e34a225a604bdbd53bdc36a4 Mon Sep 17 00:00:00 2001
+From: Adhemerval Zanella <adhemerval.zanella@linaro.org>
+Date: Fri, 18 Dec 2026 15:11:46 -0300
+Subject: [PATCH 112/118] UPSTREAM: io: Stat the fts_children entries without a
+ comparison function (BZ 35172)
+
+Since the gnulib import in glibc 2.44, fts defers the stat of the
+entries when there is no comparison function, and fts_read does it
+before returning each entry.  However, fts_children returns the list as
+is, so its entries are FTS_NSOK with an internal marker in st_size.  The
+same happens to all roots but the first if fts_children is called before
+the first fts_read.
+
+Issue stat these entries in fts_children, unless FTS_DEFER_STAT is set
+or the FTS_NOSTAT optimizations avoid it.  Also clear st_mode of the
+deferred roots, as gnulib commit f5ee21eacc does, since FTS_DEFER_STAT
+documents that it is either zero or has valid type bits.
+
+Checked on x86_64-linux-gnu and i686-linux-gnu.
+
+Reported-by: Chris Simpson <chris@nilk.net>
+Reviewed-by: Collin Funk <collin.funk1@gmail.com>
+(cherry picked from commit 8b47f714f710a9ea4726c2c0efac69244990b15f)
+---
+ NEWS                 |   2 +
+ io/Makefile          |   1 +
+ io/fts-common.c      |  27 +++++-
+ io/tst-fts-bz35172.c | 200 +++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 228 insertions(+), 2 deletions(-)
+ create mode 100644 io/tst-fts-bz35172.c
+
+diff --git a/NEWS b/NEWS
+index 814225bbc5..b8a6f91587 100644
+--- a/NEWS
++++ b/NEWS
+@@ -122,6 +122,8 @@ The following bugs are resolved with this release:
+   [35142] math: AArch64 AdvSIMD pow and powr use inconsistent tie
+     rounding
+   [35149] network: Reachable assert after res_nsend in RES_NOAAAA mode
++  [35172] libc: fts_children(ftsp, 0) returns FTS_NSOK and leaks
++    FTS_STAT_REQUIRED in st_size when compar is NULL
+ 
+ Version 2.44
+ 
+diff --git a/io/Makefile b/io/Makefile
+index a01877481a..6cd6ff1a93 100644
+--- a/io/Makefile
++++ b/io/Makefile
+@@ -200,6 +200,7 @@ tests := \
+   tst-fts-bz22944 \
+   tst-fts-bz34782 \
+   tst-fts-bz34782-root \
++  tst-fts-bz35172 \
+   tst-fts-cwdfd-follow \
+   tst-fts-follow \
+   tst-fts-lfs \
+diff --git a/io/fts-common.c b/io/fts-common.c
+index b3a75d2b90..6ad4735eae 100644
+--- a/io/fts-common.c
++++ b/io/fts-common.c
+@@ -563,6 +563,7 @@ FTS_OPEN (char * const *argv,
+                    FTS_XDEV) requires that.  */
+                 if (defer_stat && root != NULL) {
+                         p->fts_info = FTS_NSOK;
++                        p->fts_statp->st_mode = 0;
+                         fts_set_stat_required(p, true);
+                 } else {
+                         p->fts_info = fts_stat(sp, p, false);
+@@ -1231,9 +1232,21 @@ FTS_CHILDREN (FTSOBJ *sp, int instr)
+         if (ISSET(FTS_STOP))
+                 return (NULL);
+ 
+-        /* Return logical hierarchy of user's arguments. */
+-        if (p->fts_info == FTS_INIT)
++        /* Return logical hierarchy of user's arguments.  Without a
++           comparison function, fts_open defers the stat calls of all
++           roots but the first, and fts_read does them as it reaches each
++           root.  Unless the application asked to defer them, do them
++           now.  */
++        if (p->fts_info == FTS_INIT) {
++                if (instr != FTS_NAMEONLY && !ISSET(FTS_DEFER_STAT))
++                        for (FTSENTRY *r = p->fts_link; r != NULL;
++                             r = r->fts_link)
++                                if (r->fts_info == FTS_NSOK
++                                    && (r->fts_statp->st_size
++                                        == FTS_STAT_REQUIRED))
++                                        r->fts_info = fts_stat(sp, r, false);
+                 return (p->fts_link);
++        }
+ 
+         /*
+          * If not a directory being visited in pre-order, stop here.  Could
+@@ -1645,6 +1658,16 @@ mem1: ;
+                            to caller, when possible.  */
+                         set_stat_type (p->fts_statp, D_TYPE (dp));
+                         fts_set_stat_required(p, !skip_stat);
++                        /* fts_read does the deferred stat before it
++                           returns the entry, but fts_children returns the
++                           list as is, so unless the application asked to
++                           defer it, do it now.  This needs the directory
++                           to be the working directory, which it is not if
++                           the FTS_NOSTAT leaf optimization avoided the
++                           chdir.  */
++                        if (type == BCHILD && !skip_stat && descend
++                            && !ISSET(FTS_DEFER_STAT))
++                                p->fts_info = fts_stat(sp, p, false);
+                 } else {
+                         p->fts_info = fts_stat(sp, p, false);
+                 }
+diff --git a/io/tst-fts-bz35172.c b/io/tst-fts-bz35172.c
+new file mode 100644
+index 0000000000..2364188e69
+--- /dev/null
++++ b/io/tst-fts-bz35172.c
+@@ -0,0 +1,200 @@
++/* Check that fts_children returns stat information (BZ 35172).
++   Copyright (C) 2026 Free Software Foundation, Inc.
++   This file is part of the GNU C Library.
++
++   The GNU C Library is free software; you can redistribute it and/or
++   modify it under the terms of the GNU Lesser General Public
++   License as published by the Free Software Foundation; either
++   version 2.1 of the License, or (at your option) any later version.
++
++   The GNU C Library is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++   Lesser General Public License for more details.
++
++   You should have received a copy of the GNU Lesser General Public
++   License along with the GNU C Library; if not, see
++   <https://www.gnu.org/licenses/>.  */
++
++#include <array_length.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <fts.h>
++#include <stdbool.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <support/check.h>
++#include <support/support.h>
++#include <support/temp_file.h>
++#include <support/xunistd.h>
++
++static const struct
++{
++  const char *name;
++  int physical;
++  int logical;
++} entries[] =
++  {
++    { "dangling", FTS_SL, FTS_SLNONE },
++    { "dir", FTS_D, FTS_D },
++    { "file", FTS_F, FTS_F },
++    { "link", FTS_SL, FTS_F },
++  };
++
++static void
++do_prepare (int argc, char **argv)
++{
++  char *tempdir = support_create_temp_directory ("tst-fts-bz35172-");
++  xchdir (tempdir);
++  free (tempdir);
++
++  xmkdir ("dir", 0755);
++  add_temp_file ("dir");
++  int fd = xopen ("file", O_WRONLY | O_CREAT | O_EXCL, 0644);
++  xwrite (fd, "testing...\n", 12);
++  xclose (fd);
++  add_temp_file ("file");
++  xsymlink ("file", "link");
++  add_temp_file ("link");
++  xsymlink ("missing", "dangling");
++  add_temp_file ("dangling");
++}
++#define PREPARE do_prepare
++
++static int
++compare_name (const FTSENT **a, const FTSENT **b)
++{
++  return strcmp ((*a)->fts_name, (*b)->fts_name);
++}
++
++/* Check ENT, a file in the working directory, against stat or lstat. If
++   DEFERRED, ENT may also be FTS_NSOK, with either no type in st_mode or the
++   type of the directory entry.  Use fts_name, since with FTS_NOCHDIR the
++   fts_accpath of an fts_children entry points to the path buffer, which then
++   holds the parent.  */
++static void
++check_entry (const FTSENT *ent, int options, bool deferred)
++{
++  size_t i;
++  for (i = 0; i < array_length (entries); i++)
++    if (strcmp (ent->fts_name, entries[i].name) == 0)
++      break;
++  if (i == array_length (entries))
++    {
++      FAIL ("unexpected entry: %s", ent->fts_name);
++      return;
++    }
++
++  struct stat st;
++  xlstat (ent->fts_name, &st);
++  if (deferred && ent->fts_info == FTS_NSOK)
++    {
++      mode_t type = ent->fts_statp->st_mode & S_IFMT;
++      if (type != 0 && type != (st.st_mode & S_IFMT))
++	FAIL ("%s: st_mode %#o for FTS_NSOK, lstat st_mode %#o",
++	      ent->fts_name, (unsigned int) ent->fts_statp->st_mode,
++	      (unsigned int) st.st_mode);
++      return;
++    }
++
++  int expected = ((options & FTS_LOGICAL) != 0
++		  ? entries[i].logical : entries[i].physical);
++  if (ent->fts_info != expected)
++    {
++      FAIL ("%s: fts_info %d, expected %d", ent->fts_name, ent->fts_info,
++	    expected);
++      return;
++    }
++  if ((options & FTS_LOGICAL) != 0 && expected != FTS_SLNONE)
++    xstat (ent->fts_name, &st);
++  TEST_COMPARE (ent->fts_statp->st_dev, st.st_dev);
++  TEST_COMPARE (ent->fts_statp->st_ino, st.st_ino);
++  TEST_COMPARE (ent->fts_statp->st_mode, st.st_mode);
++  TEST_COMPARE (ent->fts_statp->st_size, st.st_size);
++}
++
++/* fts_children of the root directory "." after fts_read returned it.  */
++static void
++check_children (int options, bool sort)
++{
++  printf ("info: children options=%#x sort=%d\n", options, sort);
++
++  char *paths[] = { (char *) ".", NULL };
++  FTS *fts = fts_open (paths, options, sort ? compare_name : NULL);
++  TEST_VERIFY_EXIT (fts != NULL);
++  FTSENT *ent = fts_read (fts);
++  TEST_VERIFY_EXIT (ent != NULL);
++  TEST_COMPARE (ent->fts_info, FTS_D);
++
++  bool deferred = options & FTS_DEFER_STAT;
++  size_t n = 0;
++  for (ent = fts_children (fts, 0); ent != NULL; ent = ent->fts_link, n++)
++    check_entry (ent, options, deferred);
++  TEST_COMPARE (n, array_length (entries));
++
++  /* fts_read returns the entries of the list with stat information.  */
++  n = 0;
++  while ((ent = fts_read (fts)) != NULL)
++    if (ent->fts_level == 1 && ent->fts_info != FTS_DP)
++      {
++	check_entry (ent, options, false);
++	n++;
++      }
++  TEST_COMPARE (errno, 0);
++  TEST_COMPARE (n, array_length (entries));
++  TEST_COMPARE (fts_close (fts), 0);
++}
++
++/* fts_children of the root list, before the first fts_read.  */
++static void
++check_roots (int options, bool sort)
++{
++  printf ("info: roots options=%#x sort=%d\n", options, sort);
++
++  char *paths[array_length (entries) + 1];
++  for (size_t i = 0; i < array_length (entries); i++)
++    paths[i] = (char *) entries[i].name;
++  paths[array_length (entries)] = NULL;
++  FTS *fts = fts_open (paths, options, sort ? compare_name : NULL);
++  TEST_VERIFY_EXIT (fts != NULL);
++
++  bool deferred = options & FTS_DEFER_STAT;
++  size_t n = 0;
++  FTSENT *ent;
++  for (ent = fts_children (fts, 0); ent != NULL; ent = ent->fts_link, n++)
++    check_entry (ent, options, deferred);
++  TEST_COMPARE (n, array_length (entries));
++
++  n = 0;
++  while ((ent = fts_read (fts)) != NULL)
++    if (ent->fts_level == FTS_ROOTLEVEL && ent->fts_info != FTS_DP)
++      {
++	check_entry (ent, options, false);
++	n++;
++      }
++  TEST_COMPARE (errno, 0);
++  TEST_COMPARE (n, array_length (entries));
++  TEST_COMPARE (fts_close (fts), 0);
++}
++
++static int
++do_test (void)
++{
++  static const int walks[] = { FTS_PHYSICAL, FTS_LOGICAL };
++  static const int flags[] = { 0, FTS_NOCHDIR, FTS_CWDFD, FTS_DEFER_STAT };
++  for (size_t w = 0; w < array_length (walks); w++)
++    for (size_t f = 0; f < array_length (flags); f++)
++      {
++	check_children (walks[w] | flags[f], true);
++	check_children (walks[w] | flags[f], false);
++
++	check_roots (walks[w] | flags[f], true);
++	check_roots (walks[w] | flags[f], false);
++      }
++
++  return 0;
++}
++
++#include <support/test-driver.c>
+-- 
+2.98.0
+
