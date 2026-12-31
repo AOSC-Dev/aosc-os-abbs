@@ -1,0 +1,179 @@
+From d3c4f78b401e7e2647a7720cd3882d033bf1e4e8 Mon Sep 17 00:00:00 2001
+From: SignKirigami <prcups@krgm.moe>
+Date: Thu, 24 Dec 2026 15:03:52 +0800
+Subject: [PATCH 5/6] AOSCOS: Revert "Drop KGlobalAccelInterface::grabKey()"
+
+Upstream-Id: 94daed1e25dd877b145259be43aabc997ebb0489
+
+Restore the X11 key-grabbing hooks and per-key reference counting while
+retaining the 6.8 registry-owned plugin lifecycle.
+
+Assisted-by: deepseek-v4-flash
+Signed-off-by: SignKirigami <prcups@krgm.moe>
+---
+ src/globalshortcutsregistry.cpp | 57 +++++++++++++++++++++++++++++++++
+ src/globalshortcutsregistry.h   |  5 +++
+ src/kglobalaccel_interface.cpp  | 10 ++++++
+ src/kglobalaccel_interface.h    | 16 +++++++++
+ 4 files changed, 88 insertions(+)
+
+diff --git a/src/globalshortcutsregistry.cpp b/src/globalshortcutsregistry.cpp
+index d45eb02..12a562a 100644
+--- a/src/globalshortcutsregistry.cpp
++++ b/src/globalshortcutsregistry.cpp
+@@ -846,6 +846,39 @@ bool GlobalShortcutsRegistry::registerKey(const QKeySequence &key, GlobalShortcu
+     qCDebug(KGLOBALACCELD) << "Registering key" << QKeySequence(key).toString() << "for" << shortcut->context()->component()->uniqueName() << ":"
+                            << shortcut->uniqueName();
+ 
++    bool error = false;
++    int i;
++    for (i = 0; i < key.count(); i++) {
++        const int combined = key[i].toCombined();
++        auto it = _keys_count.find(combined);
++        if (it != _keys_count.end()) {
++            ++*it;
++            continue;
++        }
++        if (!_manager->grabKey(combined, true)) {
++            error = true;
++            break;
++        }
++        ++_keys_count[combined];
++    }
++
++    if (error) {
++        for (--i; i >= 0; --i) {
++            const int combined = key[i].toCombined();
++            auto it = _keys_count.find(combined);
++            if (it == _keys_count.end()) {
++                continue;
++            }
++            if (it.value() == 1) {
++                _keys_count.erase(it);
++                _manager->grabKey(combined, false);
++            } else {
++                --(it.value());
++            }
++        }
++        return false;
++    }
++
+     _active_keys.insert(key, shortcut);
+ 
+     return true;
+@@ -861,6 +894,20 @@ bool GlobalShortcutsRegistry::unregisterKey(const QKeySequence &key, GlobalShort
+         return false;
+     }
+ 
++    for (int i = 0; i < key.count(); i++) {
++        auto iter = _keys_count.find(key[i].toCombined());
++        if ((iter == _keys_count.end()) || (iter.value() <= 0)) {
++            continue;
++        }
++
++        if (iter.value() == 1) {
++            _manager->grabKey(key[i].toCombined(), false);
++            _keys_count.erase(iter);
++        } else {
++            --(iter.value());
++        }
++    }
++
+     if (shortcut && shortcut == m_lastShortcut) {
+         m_lastShortcut->context()->component()->emitGlobalShortcutEvent(*m_lastShortcut, ShortcutKeyState::Released);
+         m_lastShortcut = nullptr;
+@@ -931,6 +978,16 @@ void GlobalShortcutsRegistry::refreshServices()
+     detectAppsWithShortcuts();
+ }
+ 
++void GlobalShortcutsRegistry::grabKeys()
++{
++    activateShortcuts();
++}
++
++void GlobalShortcutsRegistry::ungrabKeys()
++{
++    deactivateShortcuts();
++}
++
+ KGlobalAccelInterface *GlobalShortcutsRegistry::interface() const
+ {
+     return _manager;
+diff --git a/src/globalshortcutsregistry.h b/src/globalshortcutsregistry.h
+index 8ca39ba..80a4b8d 100644
+--- a/src/globalshortcutsregistry.h
++++ b/src/globalshortcutsregistry.h
+@@ -135,6 +135,10 @@ public Q_SLOTS:
+ 
+     void writeSettings();
+ 
++    void grabKeys();
++
++    void ungrabKeys();
++
+ Q_SIGNALS:
+     void needsSave();
+ 
+@@ -168,6 +172,7 @@ private:
+ 
+     QMultiHash<QKeySequence, GlobalShortcut *> _active_keys;
+     QKeySequence _active_sequence;
++    QHash<int, int> _keys_count;
+ 
+     Qt::KeyboardModifiers m_currentModifiers;
+     // State machine:
+diff --git a/src/kglobalaccel_interface.cpp b/src/kglobalaccel_interface.cpp
+index 9e11bbf..58c09f2 100644
+--- a/src/kglobalaccel_interface.cpp
++++ b/src/kglobalaccel_interface.cpp
+@@ -37,6 +37,16 @@ bool KGlobalAccelInterface::keyEvent(int keyQt, ShortcutKeyState state)
+     return d->owner->keyEvent(keyQt, state);
+ }
+ 
++void KGlobalAccelInterface::grabKeys()
++{
++    d->owner->grabKeys();
++}
++
++void KGlobalAccelInterface::ungrabKeys()
++{
++    d->owner->ungrabKeys();
++}
++
+ bool KGlobalAccelInterface::pointerPressed(Qt::MouseButtons buttons)
+ {
+     return d->owner->pointerPressed(buttons);
+diff --git a/src/kglobalaccel_interface.h b/src/kglobalaccel_interface.h
+index db009ed..ed99f9e 100644
+--- a/src/kglobalaccel_interface.h
++++ b/src/kglobalaccel_interface.h
+@@ -30,6 +30,20 @@ public:
+     ~KGlobalAccelInterface() override;
+ 
+ public:
++    /**
++     * This function registers or unregisters a certain key for global capture,
++     * depending on \b grab.
++     *
++     * Before destruction, every grabbed key will be released, so this
++     * object does not need to do any tracking.
++     *
++     * \param key the Qt keycode to grab or release.
++     * \param grab true to grab they key, false to release the key.
++     *
++     * \return true if successful, otherwise false.
++     */
++    virtual bool grabKey(int key, bool grab) = 0;
++
+     void setRegistry(GlobalShortcutsRegistry *registry);
+ 
+     Q_INVOKABLE bool checkKeyPressed(int keyQt, ShortcutKeyState state)
+@@ -53,6 +67,8 @@ protected:
+      * @returns @c true if the key was handled
+      **/
+     bool keyEvent(int keyQt, ShortcutKeyState state);
++    void grabKeys();
++    void ungrabKeys();
+     /**
+      * Called by the implementation to inform us about pointer presses
+      * Currently only used for clearing modifier only shortcuts

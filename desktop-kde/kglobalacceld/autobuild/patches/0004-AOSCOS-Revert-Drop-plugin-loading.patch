@@ -1,0 +1,259 @@
+From 76340e17574736fa64c18e822b1fc16b4191c942 Mon Sep 17 00:00:00 2001
+From: SignKirigami <prcups@krgm.moe>
+Date: Thu, 24 Dec 2026 15:03:52 +0800
+Subject: [PATCH 4/6] AOSCOS: Revert "Drop plugin loading"
+
+Upstream-Id: c4555376a5a5cc62a403efda5d01bcd879c0ed11
+
+Keep the 6.8 KGlobalAccelD construction and direct event APIs. Restore
+the registry-owned platform plugin loader so standalone X11 can install
+its XCB backend without changing the Wayland input path.
+
+Assisted-by: deepseek-v4-flash
+Signed-off-by: SignKirigami <prcups@krgm.moe>
+---
+ src/globalshortcutsregistry.cpp | 63 +++++++++++++++++++++++++++++++++
+ src/globalshortcutsregistry.h   |  4 +++
+ src/kglobalaccel_interface.cpp  | 11 ++++--
+ src/kglobalaccel_interface.h    |  9 ++++-
+ src/kglobalacceld.cpp           |  5 +++
+ src/kglobalacceld.h             |  3 ++
+ 6 files changed, 91 insertions(+), 4 deletions(-)
+
+diff --git a/src/globalshortcutsregistry.cpp b/src/globalshortcutsregistry.cpp
+index c6c5f7b..d45eb02 100644
+--- a/src/globalshortcutsregistry.cpp
++++ b/src/globalshortcutsregistry.cpp
+@@ -20,16 +20,65 @@
+ #include <KApplicationTrader>
+ #include <KDesktopFile>
+ #include <KFileUtils>
++#include <KPluginMetaData>
+ #include <KSycoca>
+ 
+ #include <QDBusConnection>
+ #include <QDir>
++#include <QGuiApplication>
++#include <QJsonArray>
++#include <QPluginLoader>
+ #include <QStandardPaths>
+ 
+ #include <algorithm>
+ 
+ using namespace Qt::StringLiterals;
+ 
++static bool checkPlatform(const QJsonObject &metadata, const QString &platformName)
++{
++    const QJsonArray platforms = metadata.value(QStringLiteral("MetaData")).toObject().value(QStringLiteral("platforms")).toArray();
++    return std::any_of(platforms.begin(), platforms.end(), [&platformName](const QJsonValue &value) {
++        return QString::compare(platformName, value.toString(), Qt::CaseInsensitive) == 0;
++    });
++}
++
++static KGlobalAccelInterface *loadPlugin(GlobalShortcutsRegistry *parent)
++{
++    QString platformName = QString::fromLocal8Bit(qgetenv("KGLOBALACCELD_PLATFORM"));
++    if (platformName.isEmpty()) {
++        platformName = QGuiApplication::platformName();
++    }
++
++    const QList<QStaticPlugin> staticPlugins = QPluginLoader::staticPlugins();
++    for (const QStaticPlugin &staticPlugin : staticPlugins) {
++        const QJsonObject metadata = staticPlugin.metaData();
++        if (metadata.value(QLatin1String("IID")) != QLatin1String(KGlobalAccelInterface_iid)) {
++            continue;
++        }
++        if (checkPlatform(metadata, platformName)) {
++            if (auto *interface = qobject_cast<KGlobalAccelInterface *>(staticPlugin.instance())) {
++                interface->setRegistry(parent);
++                return interface;
++            }
++        }
++    }
++
++    const QList<KPluginMetaData> candidates = KPluginMetaData::findPlugins(QStringLiteral("org.kde.kglobalacceld.platforms"));
++    for (const KPluginMetaData &candidate : candidates) {
++        QPluginLoader loader(candidate.fileName());
++        if (!checkPlatform(loader.metaData(), platformName)) {
++            continue;
++        }
++        if (auto *interface = qobject_cast<KGlobalAccelInterface *>(loader.instance())) {
++            interface->setRegistry(parent);
++            return interface;
++        }
++    }
++
++    qCWarning(KGLOBALACCELD) << "Could not find any platform plugin";
++    return nullptr;
++}
++
+ void GlobalShortcutsRegistry::migrateKHotkeys()
+ {
+     KConfig hotkeys(QStringLiteral("khotkeysrc"));
+@@ -236,10 +285,13 @@ GlobalShortcutsRegistry::GlobalShortcutsRegistry()
+     m_refreshServicesTimer.setSingleShot(true);
+     m_refreshServicesTimer.setInterval(0);
+     connect(&m_refreshServicesTimer, &QTimer::timeout, this, &GlobalShortcutsRegistry::refreshServices);
++
++    _manager = loadPlugin(this);
+ }
+ 
+ GlobalShortcutsRegistry::~GlobalShortcutsRegistry()
+ {
++    delete _manager;
+     m_components.clear();
+     _active_keys.clear();
+ }
+@@ -781,6 +833,9 @@ void GlobalShortcutsRegistry::detectAppsWithShortcuts()
+ 
+ bool GlobalShortcutsRegistry::registerKey(const QKeySequence &key, GlobalShortcut *shortcut)
+ {
++    if (!_manager) {
++        return false;
++    }
+     if (key.isEmpty()) {
+         qCDebug(KGLOBALACCELD) << shortcut->uniqueName() << ": Attempt to register key 0.";
+         return false;
+@@ -798,6 +853,9 @@ bool GlobalShortcutsRegistry::registerKey(const QKeySequence &key, GlobalShortcu
+ 
+ bool GlobalShortcutsRegistry::unregisterKey(const QKeySequence &key, GlobalShortcut *shortcut)
+ {
++    if (!_manager) {
++        return false;
++    }
+     if (!_active_keys.contains(key, shortcut)) {
+         // The shortcut doesn't own the key or the key isn't grabbed
+         return false;
+@@ -873,6 +931,11 @@ void GlobalShortcutsRegistry::refreshServices()
+     detectAppsWithShortcuts();
+ }
+ 
++KGlobalAccelInterface *GlobalShortcutsRegistry::interface() const
++{
++    return _manager;
++}
++
+ uint64_t GlobalShortcutsRegistry::nextSerial()
+ {
+     return ++m_serial;
+diff --git a/src/globalshortcutsregistry.h b/src/globalshortcutsregistry.h
+index ee5a385..8ca39ba 100644
+--- a/src/globalshortcutsregistry.h
++++ b/src/globalshortcutsregistry.h
+@@ -118,6 +118,8 @@ public:
+ 
+     bool unregisterKey(const QKeySequence &key, GlobalShortcut *shortcut);
+ 
++    KGlobalAccelInterface *interface() const;
++
+     /**
+      * Generates the next available global shortcut serial. Global shortcut serials increase
+      * monotonically, 1 is the first valid serial. The serial describes the time when the global
+@@ -238,6 +240,8 @@ private:
+      */
+     bool isShortcutAllowed(const GlobalShortcut *shortcut) const;
+ 
++    KGlobalAccelInterface *_manager = nullptr;
++
+     GlobalShortcut *m_lastShortcut = nullptr;
+     QTimer m_refreshServicesTimer;
+     uint64_t m_serial = 0;
+diff --git a/src/kglobalaccel_interface.cpp b/src/kglobalaccel_interface.cpp
+index 7c796d0..9e11bbf 100644
+--- a/src/kglobalaccel_interface.cpp
++++ b/src/kglobalaccel_interface.cpp
+@@ -11,12 +11,16 @@
+ class KGlobalAccelInterface::Private
+ {
+ public:
++    Private(GlobalShortcutsRegistry *owner)
++        : owner(owner)
++    {
++    }
+     GlobalShortcutsRegistry *owner;
+ };
+ 
+-KGlobalAccelInterface::KGlobalAccelInterface()
+-    : QObject()
+-    , d(new Private)
++KGlobalAccelInterface::KGlobalAccelInterface(QObject *owner)
++    : QObject(owner)
++    , d(new Private(qobject_cast<GlobalShortcutsRegistry *>(owner)))
+ {
+ }
+ 
+@@ -24,6 +28,7 @@ KGlobalAccelInterface::~KGlobalAccelInterface() = default;
+ 
+ void KGlobalAccelInterface::setRegistry(GlobalShortcutsRegistry *registry)
+ {
++    setParent(registry);
+     d->owner = registry;
+ }
+ 
+diff --git a/src/kglobalaccel_interface.h b/src/kglobalaccel_interface.h
+index c81f448..db009ed 100644
+--- a/src/kglobalaccel_interface.h
++++ b/src/kglobalaccel_interface.h
+@@ -16,12 +16,17 @@
+ 
+ class GlobalShortcutsRegistry;
+ 
++#define KGlobalAccelInterface_iid "org.kde.kglobalaccel5.KGlobalAccelInterface"
++
++/**
++ * Abstract interface for plugins to implement
++ */
+ class KGLOBALACCELD_EXPORT KGlobalAccelInterface : public QObject
+ {
+     Q_OBJECT
+ 
+ public:
+-    explicit KGlobalAccelInterface();
++    explicit KGlobalAccelInterface(QObject *parent);
+     ~KGlobalAccelInterface() override;
+ 
+ public:
+@@ -77,4 +82,6 @@ protected:
+     QScopedPointer<Private> d;
+ };
+ 
++Q_DECLARE_INTERFACE(KGlobalAccelInterface, KGlobalAccelInterface_iid)
++
+ #endif
+diff --git a/src/kglobalacceld.cpp b/src/kglobalacceld.cpp
+index 6257940..6e6e5f3 100644
+--- a/src/kglobalacceld.cpp
++++ b/src/kglobalacceld.cpp
+@@ -161,6 +161,11 @@ KGlobalAccelD::KGlobalAccelD()
+     d->m_registry = std::make_unique<GlobalShortcutsRegistry>();
+ }
+ 
++KGlobalAccelInterface *KGlobalAccelD::interface() const
++{
++    return d->m_registry->interface();
++}
++
+ bool KGlobalAccelD::init()
+ {
+     qDBusRegisterMetaType<QKeySequence>();
+diff --git a/src/kglobalacceld.h b/src/kglobalacceld.h
+index 9ca45b2..b8688a5 100644
+--- a/src/kglobalacceld.h
++++ b/src/kglobalacceld.h
+@@ -11,6 +11,7 @@
+ 
+ #include "kglobalacceld_export.h"
+ 
++#include "kglobalaccel_interface.h"
+ #include "shortcutkeystate.h"
+ #include <kglobalshortcutinfo.h>
+ 
+@@ -49,6 +50,8 @@ public:
+ 
+     bool init();
+ 
++    KGlobalAccelInterface *interface() const;
++
+     bool keyEvent(int keyQt, ShortcutKeyState state);
+     bool pointerPressed(Qt::MouseButtons pointerButtons);
+     bool axisTriggered(int axis);
