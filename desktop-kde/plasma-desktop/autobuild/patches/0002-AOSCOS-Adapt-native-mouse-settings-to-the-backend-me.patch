@@ -1,0 +1,651 @@
+From daefe75604907a5e4af89d739669c7bfe8b236ca Mon Sep 17 00:00:00 2001
+From: SignKirigami <prcups@krgm.moe>
+Date: Fri, 13 Nov 2026 22:44:45 +0800
+Subject: [PATCH 02/33] AOSCOS: Adapt native mouse settings to the backend
+ merger
+
+Upstream-Id: 9096535eeb9947920ee9cad90a5c4f41af817678
+
+Keep a shared backend interface for X11 and the retained KWin Wayland
+backend after upstream folded KWinWaylandBackend into InputBackend.
+
+Assisted-by: gpt-6.1-sol
+Signed-off-by: SignKirigami <prcups@krgm.moe>
+---
+ kcms/mouse/backends/CMakeLists.txt            |   1 +
+ .../backends/kwin_wl/kwin_wl_backend.cpp      | 198 ++++++++++++++++++
+ kcms/mouse/backends/kwin_wl/kwin_wl_backend.h |  57 +++++
+ kcms/mouse/inputbackend.cpp                   | 189 +----------------
+ kcms/mouse/inputbackend.h                     |  82 ++++----
+ kcms/mouse/kcm.cpp                            |   2 +-
+ kcms/mouse/mousemoduledata.cpp                |   2 +-
+ 7 files changed, 312 insertions(+), 219 deletions(-)
+ create mode 100644 kcms/mouse/backends/kwin_wl/kwin_wl_backend.cpp
+ create mode 100644 kcms/mouse/backends/kwin_wl/kwin_wl_backend.h
+
+diff --git a/kcms/mouse/backends/CMakeLists.txt b/kcms/mouse/backends/CMakeLists.txt
+index c0cfd474f1..aa20200e42 100644
+--- a/kcms/mouse/backends/CMakeLists.txt
++++ b/kcms/mouse/backends/CMakeLists.txt
+@@ -2,6 +2,7 @@
+ 
+ target_sources(kcm_mouse
+     PUBLIC
++        kwin_wl/kwin_wl_backend.cpp
+         kwin_wl/kwin_wl_device.cpp
+ )
+ 
+diff --git a/kcms/mouse/backends/kwin_wl/kwin_wl_backend.cpp b/kcms/mouse/backends/kwin_wl/kwin_wl_backend.cpp
+new file mode 100644
+index 0000000000..1cac00d57c
+--- /dev/null
++++ b/kcms/mouse/backends/kwin_wl/kwin_wl_backend.cpp
+@@ -0,0 +1,198 @@
++/*
++    SPDX-FileCopyrightText: 2018 Roman Gilg <subdiff@gmail.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#include "kwin_wl_backend.h"
++
++#include <algorithm>
++
++#include <KLocalizedString>
++#include <KSharedConfig>
++
++#include <QKeySequence>
++#include <QStringList>
++
++#include "devicesmodel.h"
++#include "logging.h"
++
++KWinWaylandBackend::KWinWaylandBackend()
++    : InputBackend()
++    , m_devicesModel(new KWinDevices::DevicesModel(KWinDevices::DevicesModel::Kind::Pointers, {{QStringLiteral("touchpad"), false}}, this))
++{
++    connect(m_devicesModel, &QAbstractItemModel::rowsInserted, this, &KWinWaylandBackend::onDeviceRowsInserted);
++    connect(m_devicesModel, &QAbstractItemModel::rowsAboutToBeRemoved, this, &KWinWaylandBackend::onDeviceRowsAboutToBeRemoved);
++
++    connect(this, &InputBackend::buttonMappingChanged, this, &InputBackend::needsSaveChanged);
++
++    findDevices();
++}
++
++KWinWaylandBackend::~KWinWaylandBackend()
++{
++}
++
++void KWinWaylandBackend::findDevices()
++{
++    for (int i = 0; i < m_devicesModel->rowCount(QModelIndex()); ++i) {
++        const QString sysName = m_devicesModel->index(i).data(KWinDevices::DevicesModel::SysNameRole).toString();
++
++        auto dev = std::make_unique<KWinWaylandDevice>(sysName);
++        if (!dev->init()) {
++            qCCritical(KCM_MOUSE) << "Error on creating device object" << sysName;
++            m_errorString = i18n("Critical error on reading fundamental device infos of %1.", sysName);
++            return;
++        }
++        connect(dev.get(), &KWinWaylandDevice::needsSaveChanged, this, &InputBackend::needsSaveChanged);
++        qCDebug(KCM_MOUSE).nospace() << "Device found: " << dev->name() << " (" << dev->sysName() << ")";
++        m_devices.push_back(std::move(dev));
++    }
++}
++
++bool KWinWaylandBackend::forAllDevices(bool (KWinWaylandDevice::*f)()) const
++{
++    bool ok = true;
++    for (const auto &device : std::as_const(m_devices)) {
++        ok &= (device.get()->*f)();
++    }
++    return ok;
++}
++
++KConfigGroup KWinWaylandBackend::mouseButtonRebindsConfigGroup()
++{
++    return KSharedConfig::openConfig(u"kcminputrc"_s)->group(u"ButtonRebinds"_s).group(u"Mouse"_s);
++}
++
++bool KWinWaylandBackend::save()
++{
++    KConfigGroup buttonGroup = mouseButtonRebindsConfigGroup();
++
++    for (const auto &[buttonName, variant] : std::as_const(m_buttonMapping).asKeyValueRange()) {
++        if (const auto keySequence = variant.value<QKeySequence>(); !keySequence.isEmpty()) {
++            const auto value = QStringList{u"Key"_s, keySequence.toString(QKeySequence::PortableText)};
++            buttonGroup.writeEntry(buttonName, value, KConfig::Notify);
++        } else {
++            buttonGroup.deleteEntry(buttonName, KConfig::Notify);
++        }
++    }
++
++    return forAllDevices(&KWinWaylandDevice::save);
++}
++
++bool KWinWaylandBackend::load()
++{
++    m_loadedButtonMapping.clear();
++    const KConfigGroup buttonGroup = mouseButtonRebindsConfigGroup();
++
++    for (int i = 1; i <= 24; ++i) {
++        const auto buttonName = QLatin1String("ExtraButton%1").arg(QString::number(i));
++        const auto entry = buttonGroup.readEntry(buttonName, QStringList());
++        if (entry.size() == 2 && entry.first() == QLatin1String("Key")) {
++            if (const auto keySequence = QKeySequence::fromString(entry.at(1), QKeySequence::PortableText); !keySequence.isEmpty()) {
++                m_loadedButtonMapping.insert(buttonName, keySequence);
++            }
++        }
++    }
++    setButtonMapping(m_loadedButtonMapping);
++
++    return forAllDevices(&KWinWaylandDevice::init);
++}
++
++bool KWinWaylandBackend::defaults()
++{
++    return forAllDevices(&KWinWaylandDevice::defaults);
++}
++
++bool KWinWaylandBackend::isSaveNeeded() const
++{
++    return m_buttonMapping != m_loadedButtonMapping || std::ranges::any_of(std::as_const(m_devices), [](const std::unique_ptr<KWinWaylandDevice> &device) {
++               return device->isSaveNeeded();
++           });
++}
++
++QVariantMap KWinWaylandBackend::buttonMapping() const
++{
++    return m_buttonMapping;
++}
++
++void KWinWaylandBackend::setButtonMapping(const QVariantMap &mapping)
++{
++    if (m_buttonMapping != mapping) {
++        m_buttonMapping = mapping;
++        Q_EMIT buttonMappingChanged();
++    }
++}
++
++void KWinWaylandBackend::onDeviceRowsInserted(const QModelIndex &parent, int first, int last)
++{
++    for (int i = first; i <= last; ++i) {
++        const QString sysName = m_devicesModel->index(i, 0, parent).data(KWinDevices::DevicesModel::SysNameRole).toString();
++
++        auto dev = std::make_unique<KWinWaylandDevice>(sysName);
++        if (!dev->init()) {
++            Q_EMIT deviceAdded(false);
++            return;
++        }
++
++        connect(dev.get(), &KWinWaylandDevice::needsSaveChanged, this, &InputBackend::needsSaveChanged);
++        qCDebug(KCM_MOUSE).nospace() << "Device connected: " << dev->name() << " (" << dev->sysName() << ")";
++        m_devices.push_back(std::move(dev));
++        Q_EMIT deviceAdded(true);
++        Q_EMIT inputDevicesChanged();
++    }
++}
++
++void KWinWaylandBackend::onDeviceRowsAboutToBeRemoved(const QModelIndex &parent, int first, int last)
++{
++    bool deviceNeededSave = true;
++    for (int i = first; i <= last; ++i) {
++        const QString sysName = m_devicesModel->index(i, 0, parent).data(KWinDevices::DevicesModel::SysNameRole).toString();
++
++        const auto it = std::ranges::find_if(std::as_const(m_devices), [&sysName](const std::unique_ptr<KWinWaylandDevice> &device) {
++            return device->sysName() == sysName;
++        });
++        if (it == m_devices.cend()) {
++            continue;
++        }
++        const int index = std::distance(m_devices.cbegin(), it);
++
++        // delete at the end of the function, after change signals have been fired
++        std::unique_ptr<KWinWaylandDevice> dev = std::move(m_devices[index]);
++        m_devices.erase(m_devices.cbegin() + index);
++
++        deviceNeededSave &= dev->isSaveNeeded();
++        disconnect(dev.get(), nullptr, this, nullptr);
++
++        qCDebug(KCM_MOUSE).nospace() << "Device disconnected: " << dev->name() << " (" << sysName << ")";
++
++        Q_EMIT deviceRemoved(index);
++        Q_EMIT inputDevicesChanged();
++    }
++
++    if (deviceNeededSave) {
++        Q_EMIT needsSaveChanged();
++    }
++}
++
++QList<InputDevice *> KWinWaylandBackend::inputDevices() const
++{
++    QList<InputDevice *> devices;
++    devices.reserve(m_devices.size());
++    for (const auto &device : m_devices) {
++        devices.append(device.get());
++    }
++    return devices;
++}
++
++int KWinWaylandBackend::deviceCount() const
++{
++    return m_devices.size();
++}
++
++QString KWinWaylandBackend::errorString() const
++{
++    return m_errorString;
++}
++
++#include "moc_kwin_wl_backend.cpp"
+diff --git a/kcms/mouse/backends/kwin_wl/kwin_wl_backend.h b/kcms/mouse/backends/kwin_wl/kwin_wl_backend.h
+new file mode 100644
+index 0000000000..4fa8bc0b73
+--- /dev/null
++++ b/kcms/mouse/backends/kwin_wl/kwin_wl_backend.h
+@@ -0,0 +1,57 @@
++/*
++    SPDX-FileCopyrightText: 2018 Roman Gilg <subdiff@gmail.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#pragma once
++
++#include "inputbackend.h"
++#include "kwin_wl_device.h"
++
++#include <KConfigGroup>
++
++#include <memory>
++#include <vector>
++
++namespace KWinDevices
++{
++class DevicesModel;
++}
++
++class KWinWaylandBackend : public InputBackend
++{
++    Q_OBJECT
++
++public:
++    explicit KWinWaylandBackend();
++    ~KWinWaylandBackend();
++
++    bool save() override;
++    bool load() override;
++    bool defaults() override;
++    bool isSaveNeeded() const override;
++    QString errorString() const override;
++    int deviceCount() const override;
++    QList<InputDevice *> inputDevices() const override;
++
++    QVariantMap buttonMapping() const override;
++    void setButtonMapping(const QVariantMap &mapping) override;
++
++private:
++    void findDevices();
++    // all_of without short-circuiting is like for_each but with an AND-reduced accumulator.
++    bool forAllDevices(bool (KWinWaylandDevice::*f)()) const;
++
++    void onDeviceRowsInserted(const QModelIndex &parent, int first, int last);
++    void onDeviceRowsAboutToBeRemoved(const QModelIndex &parent, int first, int last);
++
++    static KConfigGroup mouseButtonRebindsConfigGroup();
++
++    KWinDevices::DevicesModel *m_devicesModel;
++    std::vector<std::unique_ptr<KWinWaylandDevice>> m_devices;
++    QVariantMap m_buttonMapping;
++    QVariantMap m_loadedButtonMapping;
++
++    QString m_errorString;
++};
+diff --git a/kcms/mouse/inputbackend.cpp b/kcms/mouse/inputbackend.cpp
+index 417b758e22..26d9043765 100644
+--- a/kcms/mouse/inputbackend.cpp
++++ b/kcms/mouse/inputbackend.cpp
+@@ -7,197 +7,26 @@
+ #include "inputbackend.h"
+ #include "logging.h"
+ 
+-#include <KLocalizedString>
+-#include <KSharedConfig>
+ #include <KWindowSystem>
+ 
+-#include <QKeySequence>
+ #include <qqml.h>
+ 
+-#include "devicesmodel.h"
+-#include "logging.h"
+-
+-void InputBackend::registerImplementationTypes(const char *uri)
+-{
+-    qmlRegisterUncreatableType<InputBackend>(uri, 1, 0, "KWinWaylandBackend", QString());
+-}
+-
+-InputBackend::InputBackend()
+-    : QObject()
+-    , m_devicesModel(new KWinDevices::DevicesModel(KWinDevices::DevicesModel::Kind::Pointers, {{QStringLiteral("touchpad"), false}}, this))
+-{
+-    connect(m_devicesModel, &QAbstractItemModel::rowsInserted, this, &InputBackend::onDeviceRowsInserted);
+-    connect(m_devicesModel, &QAbstractItemModel::rowsAboutToBeRemoved, this, &InputBackend::onDeviceRowsAboutToBeRemoved);
+-
+-    connect(this, &InputBackend::buttonMappingChanged, this, &InputBackend::needsSaveChanged);
+-
+-    findDevices();
+-}
+-
+-InputBackend::~InputBackend()
+-{
+-}
+-
+-void InputBackend::findDevices()
+-{
+-    for (int i = 0; i < m_devicesModel->rowCount(QModelIndex()); ++i) {
+-        const QString sysName = m_devicesModel->index(i).data(KWinDevices::DevicesModel::SysNameRole).toString();
+-
+-        auto dev = std::make_unique<KWinWaylandDevice>(sysName);
+-        if (!dev->init()) {
+-            qCCritical(KCM_MOUSE) << "Error on creating device object" << sysName;
+-            m_errorString = i18n("Critical error on reading fundamental device infos of %1.", sysName);
+-            return;
+-        }
+-        connect(dev.get(), &KWinWaylandDevice::needsSaveChanged, this, &InputBackend::needsSaveChanged);
+-        qCDebug(KCM_MOUSE).nospace() << "Device found: " << dev->name() << " (" << dev->sysName() << ")";
+-        m_devices.push_back(std::move(dev));
+-    }
+-}
+-
+-bool InputBackend::forAllDevices(bool (KWinWaylandDevice::*f)()) const
+-{
+-    bool ok = true;
+-    for (const auto &device : std::as_const(m_devices)) {
+-        ok &= (device.get()->*f)();
+-    }
+-    return ok;
+-}
+-
+-KConfigGroup InputBackend::mouseButtonRebindsConfigGroup()
+-{
+-    return KSharedConfig::openConfig(u"kcminputrc"_s)->group(u"ButtonRebinds"_s).group(u"Mouse"_s);
+-}
+-
+-bool InputBackend::save()
+-{
+-    KConfigGroup buttonGroup = mouseButtonRebindsConfigGroup();
+-
+-    for (const auto &[buttonName, variant] : std::as_const(m_buttonMapping).asKeyValueRange()) {
+-        if (const auto keySequence = variant.value<QKeySequence>(); !keySequence.isEmpty()) {
+-            const auto value = QStringList{u"Key"_s, keySequence.toString(QKeySequence::PortableText)};
+-            buttonGroup.writeEntry(buttonName, value, KConfig::Notify);
+-        } else {
+-            buttonGroup.deleteEntry(buttonName, KConfig::Notify);
+-        }
+-    }
+-
+-    return forAllDevices(&KWinWaylandDevice::save);
+-}
+-
+-bool InputBackend::load()
+-{
+-    m_loadedButtonMapping.clear();
+-    const KConfigGroup buttonGroup = mouseButtonRebindsConfigGroup();
+-
+-    for (int i = 1; i <= 24; ++i) {
+-        const auto buttonName = QLatin1String("ExtraButton%1").arg(QString::number(i));
+-        const auto entry = buttonGroup.readEntry(buttonName, QStringList());
+-        if (entry.size() == 2 && entry.first() == QLatin1String("Key")) {
+-            if (const auto keySequence = QKeySequence::fromString(entry.at(1), QKeySequence::PortableText); !keySequence.isEmpty()) {
+-                m_loadedButtonMapping.insert(buttonName, keySequence);
+-            }
+-        }
+-    }
+-    setButtonMapping(m_loadedButtonMapping);
++#include "backends/kwin_wl/kwin_wl_backend.h"
+ 
+-    return forAllDevices(&KWinWaylandDevice::init);
+-}
+-
+-bool InputBackend::defaults()
+-{
+-    return forAllDevices(&KWinWaylandDevice::defaults);
+-}
+-
+-bool InputBackend::isSaveNeeded() const
+-{
+-    return m_buttonMapping != m_loadedButtonMapping || std::ranges::any_of(std::as_const(m_devices), [](const std::unique_ptr<KWinWaylandDevice> &device) {
+-               return device->isSaveNeeded();
+-           });
+-}
+-
+-QVariantMap InputBackend::buttonMapping() const
+-{
+-    return m_buttonMapping;
+-}
+-
+-void InputBackend::setButtonMapping(const QVariantMap &mapping)
++std::unique_ptr<InputBackend> InputBackend::create()
+ {
+-    if (m_buttonMapping != mapping) {
+-        m_buttonMapping = mapping;
+-        Q_EMIT buttonMappingChanged();
++    if (KWindowSystem::isPlatformWayland()) {
++        qCDebug(KCM_MOUSE) << "Using KWin+Wayland backend";
++        return std::make_unique<KWinWaylandBackend>();
+     }
+-}
+-
+-void InputBackend::onDeviceRowsInserted(const QModelIndex &parent, int first, int last)
+-{
+-    for (int i = first; i <= last; ++i) {
+-        const QString sysName = m_devicesModel->index(i, 0, parent).data(KWinDevices::DevicesModel::SysNameRole).toString();
+ 
+-        auto dev = std::make_unique<KWinWaylandDevice>(sysName);
+-        if (!dev->init()) {
+-            Q_EMIT deviceAdded(false);
+-            return;
+-        }
+-
+-        connect(dev.get(), &KWinWaylandDevice::needsSaveChanged, this, &InputBackend::needsSaveChanged);
+-        qCDebug(KCM_MOUSE).nospace() << "Device connected: " << dev->name() << " (" << dev->sysName() << ")";
+-        m_devices.push_back(std::move(dev));
+-        Q_EMIT deviceAdded(true);
+-        Q_EMIT inputDevicesChanged();
+-    }
++    qCCritical(KCM_MOUSE) << "Not able to select appropriate backend.";
++    return nullptr;
+ }
+ 
+-void InputBackend::onDeviceRowsAboutToBeRemoved(const QModelIndex &parent, int first, int last)
+-{
+-    bool deviceNeededSave = true;
+-    for (int i = first; i <= last; ++i) {
+-        const QString sysName = m_devicesModel->index(i, 0, parent).data(KWinDevices::DevicesModel::SysNameRole).toString();
+-
+-        const auto it = std::ranges::find_if(std::as_const(m_devices), [&sysName](const std::unique_ptr<KWinWaylandDevice> &device) {
+-            return device->sysName() == sysName;
+-        });
+-        if (it == m_devices.cend()) {
+-            continue;
+-        }
+-        const int index = std::distance(m_devices.cbegin(), it);
+-
+-        // delete at the end of the function, after change signals have been fired
+-        std::unique_ptr<KWinWaylandDevice> dev = std::move(m_devices[index]);
+-        m_devices.erase(m_devices.cbegin() + index);
+-
+-        deviceNeededSave &= dev->isSaveNeeded();
+-        disconnect(dev.get(), nullptr, this, nullptr);
+-
+-        qCDebug(KCM_MOUSE).nospace() << "Device disconnected: " << dev->name() << " (" << sysName << ")";
+-
+-        Q_EMIT deviceRemoved(index);
+-        Q_EMIT inputDevicesChanged();
+-    }
+-
+-    if (deviceNeededSave) {
+-        Q_EMIT needsSaveChanged();
+-    }
+-}
+-
+-QList<InputDevice *> InputBackend::inputDevices() const
+-{
+-    QList<InputDevice *> devices;
+-    devices.reserve(m_devices.size());
+-    for (const auto &device : m_devices) {
+-        devices.append(device.get());
+-    }
+-    return devices;
+-}
+-
+-int InputBackend::deviceCount() const
+-{
+-    return m_devices.size();
+-}
+-
+-QString InputBackend::errorString() const
++void InputBackend::registerImplementationTypes(const char *uri)
+ {
+-    return m_errorString;
++    qmlRegisterUncreatableType<KWinWaylandBackend>(uri, 1, 0, "KWinWaylandBackend", QString());
+ }
+ 
+ #include <fixx11h.h>
+diff --git a/kcms/mouse/inputbackend.h b/kcms/mouse/inputbackend.h
+index 83da60c9fd..4cd0b23d5f 100644
+--- a/kcms/mouse/inputbackend.h
++++ b/kcms/mouse/inputbackend.h
+@@ -13,15 +13,6 @@
+ #include <QObject>
+ #include <QVariantHash>
+ 
+-#include "backends/kwin_wl/kwin_wl_device.h"
+-
+-#include <KConfigGroup>
+-
+-namespace KWinDevices
+-{
+-class DevicesModel;
+-}
+-
+ class InputBackend : public QObject
+ {
+     Q_OBJECT
+@@ -30,22 +21,56 @@ class InputBackend : public QObject
+     Q_PROPERTY(QVariantMap buttonMapping READ buttonMapping WRITE setButtonMapping NOTIFY buttonMappingChanged FINAL)
+     Q_PROPERTY(int buttonMappingCount READ buttonMappingCount NOTIFY buttonMappingChanged STORED false FINAL)
+ 
++protected:
++    explicit InputBackend() = default;
++
+ public:
++    static std::unique_ptr<InputBackend> create();
+     static void registerImplementationTypes(const char *uri);
+ 
+-    explicit InputBackend();
+-    ~InputBackend();
++    virtual bool save()
++    {
++        return false;
++    }
++
++    virtual bool load()
++    {
++        return false;
++    }
++
++    virtual bool defaults()
++    {
++        return false;
++    }
++
++    virtual bool isSaveNeeded() const
++    {
++        return false;
++    }
++
++    virtual QString errorString() const
++    {
++        return QString();
++    }
+ 
+-    bool save();
+-    bool load();
+-    bool defaults();
+-    bool isSaveNeeded() const;
+-    QString errorString() const;
+-    int deviceCount() const;
+-    QList<InputDevice *> inputDevices() const;
++    virtual int deviceCount() const
++    {
++        return 0;
++    }
+ 
+-    QVariantMap buttonMapping() const;
+-    void setButtonMapping(const QVariantMap &mapping);
++    virtual QList<InputDevice *> inputDevices() const
++    {
++        return {};
++    }
++
++    virtual QVariantMap buttonMapping() const
++    {
++        return {};
++    }
++
++    virtual void setButtonMapping([[maybe_unused]] const QVariantMap &mapping)
++    {
++    }
+ 
+     // Because QML can't QVariantMap::count() on its own.
+     int buttonMappingCount() const
+@@ -60,21 +85,4 @@ Q_SIGNALS:
+     void deviceAdded(bool success);
+     void deviceRemoved(int index);
+     void buttonMappingChanged();
+-
+-private:
+-    void findDevices();
+-    // all_of without short-circuiting is like for_each but with an AND-reduced accumulator.
+-    bool forAllDevices(bool (KWinWaylandDevice::*f)()) const;
+-
+-    void onDeviceRowsInserted(const QModelIndex &parent, int first, int last);
+-    void onDeviceRowsAboutToBeRemoved(const QModelIndex &parent, int first, int last);
+-
+-    static KConfigGroup mouseButtonRebindsConfigGroup();
+-
+-    KWinDevices::DevicesModel *m_devicesModel;
+-    std::vector<std::unique_ptr<KWinWaylandDevice>> m_devices;
+-    QVariantMap m_buttonMapping;
+-    QVariantMap m_loadedButtonMapping;
+-
+-    QString m_errorString;
+ };
+diff --git a/kcms/mouse/kcm.cpp b/kcms/mouse/kcm.cpp
+index 58c3d9870c..3b5226ddbe 100644
+--- a/kcms/mouse/kcm.cpp
++++ b/kcms/mouse/kcm.cpp
+@@ -56,7 +56,7 @@ KCMMouse::KCMMouse(QObject *parent, const KPluginMetaData &data, [[maybe_unused]
+     qmlRegisterUncreatableType<InputDevice>(uri, 1, 0, "InputDevice", QString());
+     InputBackend::registerImplementationTypes(uri);
+ 
+-    m_inputBackend = std::make_unique<InputBackend>();
++    m_inputBackend = InputBackend::create();
+ 
+     m_initError = !m_inputBackend->errorString().isNull();
+ 
+diff --git a/kcms/mouse/mousemoduledata.cpp b/kcms/mouse/mousemoduledata.cpp
+index 2b1e9011a8..735464e123 100644
+--- a/kcms/mouse/mousemoduledata.cpp
++++ b/kcms/mouse/mousemoduledata.cpp
+@@ -11,7 +11,7 @@
+ MouseModuleData::MouseModuleData(QObject *parent)
+     : KCModuleData(parent)
+ {
+-    m_backend = std::make_unique<InputBackend>();
++    m_backend = InputBackend::create();
+     connect(m_backend.get(), &InputBackend::inputDevicesChanged, this, &MouseModuleData::updateRelevance);
+     updateRelevance();
+ }
