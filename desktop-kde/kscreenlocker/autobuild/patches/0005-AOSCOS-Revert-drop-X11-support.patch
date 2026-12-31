@@ -1,47 +1,34 @@
-From f39d0a80a27a4f5262e5da33b83cb3843fbffb1f Mon Sep 17 00:00:00 2001
+From 7f6131a1668426ea372c5d9ba8d7b87d22c0c099 Mon Sep 17 00:00:00 2001
 From: SignKirigami <prcups@krgm.moe>
-Date: Sun, 15 Nov 2026 22:38:50 +0800
-Subject: [PATCH 1/3] AOSCOS: Lock native X11 sessions with keyboard and
- pointer grabs
-
-Select the X11 locker for XCB sessions; keep the Wayland locker and the
-shared greeter. Include the grab tests to cover X11 lock behavior.
+Date: Mon, 28 Dec 2026 16:30:14 +0800
+Subject: [PATCH 5/7] AOSCOS: Revert "drop X11 support"
 
 Upstream-Id: cbba5414226c9132a484208d6ce76e9e1f8ca043
+
+Restore the X11 locker backend, native grabs, session integration, and X11 platform selection. Generic locker lifetime, hiding, and user-activity handling are restored by the preceding commits; retain the 6.8 EmergencyWindow fallback and current APIs.
 
 Assisted-by: deepseek-v4-flash
 Signed-off-by: SignKirigami <prcups@krgm.moe>
 ---
- CMakeLists.txt                |  21 ++
- abstractlocker.cpp            | 128 ++++++++
- abstractlocker.h              |  78 +++++
- autotests/CMakeLists.txt      |  41 +++
- autotests/keyboardgrabber.cpp |  53 ++++
- autotests/pointergrabber.cpp  |  54 ++++
- autotests/x11lockertest.cpp   | 261 ++++++++++++++++
- config-unix.h.cmake           |   2 +
- globalaccel.cpp               |  87 ++++++
- globalaccel.h                 |  11 +
- greeter/CMakeLists.txt        |   2 +
- greeter/greeterapp.cpp        |  58 +++-
- greeter/main.cpp              |   8 +
- ksldapp.cpp                   | 260 ++++++++++++++-
- ksldapp.h                     |  35 +++
- x11info.h                     |  37 +++
- x11locker.cpp                 | 573 ++++++++++++++++++++++++++++++++++
- x11locker.h                   |  56 ++++
- 18 files changed, 1761 insertions(+), 4 deletions(-)
- create mode 100644 abstractlocker.cpp
- create mode 100644 abstractlocker.h
- create mode 100644 autotests/keyboardgrabber.cpp
- create mode 100644 autotests/pointergrabber.cpp
- create mode 100644 autotests/x11lockertest.cpp
+ CMakeLists.txt         |  19 ++
+ config-unix.h.cmake    |   2 +
+ globalaccel.cpp        |  87 +++++++
+ globalaccel.h          |  11 +
+ greeter/CMakeLists.txt |   2 +
+ greeter/greeterapp.cpp |  54 +++-
+ greeter/main.cpp       |   8 +
+ ksldapp.cpp            | 224 +++++++++++++++-
+ ksldapp.h              |  29 +++
+ x11info.h              |  37 +++
+ x11locker.cpp          | 573 +++++++++++++++++++++++++++++++++++++++++
+ x11locker.h            |  56 ++++
+ 12 files changed, 1098 insertions(+), 4 deletions(-)
  create mode 100644 x11info.h
  create mode 100644 x11locker.cpp
  create mode 100644 x11locker.h
 
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 2ab5ecc..068ef8e 100644
+index 46950d01..068ef8e1 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -48,6 +48,16 @@ find_package(KF6 ${KF6_MIN_VERSION} REQUIRED COMPONENTS
@@ -61,13 +48,7 @@ index 2ab5ecc..068ef8e 100644
  find_package(LayerShellQt REQUIRED)
  find_package(KF6Screen REQUIRED)
  
-@@ -130,10 +140,14 @@ set(kscreensaver_dbusXML dbus/org.kde.screensaver.xml)
- set(powerdevilpolicyagent_xml dbus/kf6_org.kde.Solid.PowerManagement.PolicyAgent.xml)
- 
- set(ksld_SRCS
-+   abstractlocker.cpp
-+   abstractlocker.h
-    emergencywindow.cpp
+@@ -136,6 +146,8 @@ set(ksld_SRCS
     globalaccel.cpp
     interface.cpp
     ksldapp.cpp
@@ -76,7 +57,7 @@ index 2ab5ecc..068ef8e 100644
     logind.cpp
     powermanagement_inhibition.cpp
     emergencywindow.h
-@@ -172,6 +186,9 @@ PRIVATE
+@@ -174,6 +186,9 @@ PRIVATE
     KF6::ConfigGui
     KF6::Package
     KF6::WindowSystem
@@ -86,7 +67,7 @@ index 2ab5ecc..068ef8e 100644
  )
  
  set(kscreenlocker_greet_bin_abs ${CMAKE_INSTALL_FULL_LIBEXECDIR}/kscreenlocker_greet)
-@@ -182,6 +199,10 @@ target_compile_definitions(KScreenLocker PRIVATE
+@@ -184,6 +199,10 @@ target_compile_definitions(KScreenLocker PRIVATE
      KSCREENLOCKER_GREET_BIN_REL="${kscreenlocker_greet_bin_rel}"
  )
  
@@ -97,661 +78,8 @@ index 2ab5ecc..068ef8e 100644
  target_include_directories(KScreenLocker INTERFACE "$<INSTALL_INTERFACE:${KSLD_INCLUDEDIR}>")
  
  # Needed to compile on Arm target.
-diff --git a/abstractlocker.cpp b/abstractlocker.cpp
-new file mode 100644
-index 0000000..bdbfa63
---- /dev/null
-+++ b/abstractlocker.cpp
-@@ -0,0 +1,128 @@
-+/*
-+SPDX-FileCopyrightText: 1999 Martin R. Jones <mjones@kde.org>
-+SPDX-FileCopyrightText: 2002 Luboš Luňák <l.lunak@kde.org>
-+SPDX-FileCopyrightText: 2003 Oswald Buddenhagen <ossi@kde.org>
-+SPDX-FileCopyrightText: 2008 Chani Armitage <chanika@gmail.com>
-+SPDX-FileCopyrightText: 2011 Martin Gräßlin <mgraesslin@kde.org>
-+SPDX-FileCopyrightText: 2015 Bhushan Shah <bhush94@gmail.com>
-+
-+SPDX-License-Identifier: GPL-2.0-or-later
-+*/
-+
-+#include "abstractlocker.h"
-+#include "kscreenlocker_logging.h"
-+
-+#include <QApplication>
-+#include <QDBusConnection>
-+#include <QDBusConnectionInterface>
-+#include <QPainter>
-+#include <QScreen>
-+
-+#include <KLocalizedString>
-+
-+namespace ScreenLocker
-+{
-+BackgroundWindow::BackgroundWindow(AbstractLocker *lock)
-+    : QRasterWindow()
-+    , m_lock(lock)
-+{
-+    qCDebug(KSCREENLOCKER) << "Creating BackgroundWindow";
-+    setFlags(Qt::X11BypassWindowManagerHint | Qt::FramelessWindowHint);
-+    setProperty("org_kde_ksld_emergency", true);
-+}
-+
-+BackgroundWindow::~BackgroundWindow() = default;
-+
-+void BackgroundWindow::paintEvent(QPaintEvent *)
-+{
-+    qCDebug(KSCREENLOCKER) << "Painting BackgroundWindow";
-+    QPainter p(this);
-+    p.fillRect(0, 0, width(), height(), Qt::black);
-+    if (m_greeterFailure) {
-+        auto text = ki18n(
-+            "The screen locker is broken and unlocking is not possible anymore.\n"
-+            "In order to unlock it either ConsoleKit or LoginD is needed, neither\n"
-+            "of which could be found on your system.");
-+        auto text_ck = ki18nc("%1 = other terminal",
-+                              "The screen locker is broken and unlocking is not possible anymore.\n"
-+                              "In order to unlock it, switch to a virtual terminal (e.g. Ctrl+Alt+F%1),\n"
-+                              "log in as root and execute the command:\n\n"
-+                              "# ck-unlock-session <session-name>\n\n");
-+        auto text_ld = ki18nc("%1 = other terminal, %2 = session ID, %3 = this terminal",
-+                              "The screen locker is broken and unlocking is not possible anymore.\n"
-+                              "In order to unlock it, switch to a virtual terminal (e.g. Ctrl+Alt+F%1),\n"
-+                              "log in to your account and execute the command:\n\n"
-+                              "loginctl unlock-session %2\n\n"
-+                              "Then log out of the virtual session by pressing Ctrl+D, and switch\n"
-+                              "back to the running session (Ctrl+Alt+F%3).\n"
-+                              "Should you have forgotten the instructions, you can get back to this\n"
-+                              "screen by pressing Ctrl+Alt+F%3\n\n");
-+
-+        auto haveService = [](QString service) {
-+            return QDBusConnection::systemBus().interface()->isServiceRegistered(service);
-+        };
-+        if (haveService(QStringLiteral("org.freedesktop.ConsoleKit"))) {
-+            auto virtualTerminalId = qgetenv("XDG_VTNR").toInt();
-+            text = text_ck.subs(virtualTerminalId == 2 ? 1 : 2);
-+        } else if (haveService(QStringLiteral("org.freedesktop.login1"))) {
-+            text = text_ld;
-+            auto virtualTerminalId = qgetenv("XDG_VTNR").toInt();
-+            text = text.subs(virtualTerminalId == 2 ? 1 : 2);
-+            text = text.subs(QString::fromLocal8Bit(qgetenv("XDG_SESSION_ID")));
-+            text = text.subs(virtualTerminalId);
-+        }
-+
-+        p.setPen(Qt::white);
-+        QFont f = p.font();
-+        f.setBold(true);
-+        f.setPointSize(24);
-+        // for testing emergency mode, we need to disable antialias, as otherwise
-+        // screen wouldn't be completely black and white.
-+        if (qEnvironmentVariableIsSet("KSLD_TESTMODE")) {
-+            f.setStyleStrategy(QFont::NoAntialias);
-+        }
-+        p.setFont(f);
-+        const auto screens = QGuiApplication::screens();
-+        for (auto s : screens) {
-+            p.drawText(s->geometry(), Qt::AlignVCenter | Qt::AlignHCenter, text.toString());
-+        }
-+    }
-+    m_lock->stayOnTop();
-+}
-+
-+void BackgroundWindow::emergencyShow()
-+{
-+    qCDebug(KSCREENLOCKER) << "BackgroundWindow::emergencyShow() called";
-+    m_greeterFailure = true;
-+    update();
-+    show();
-+}
-+
-+AbstractLocker::AbstractLocker(QObject *parent)
-+    : QObject(parent)
-+{
-+    if (qobject_cast<QGuiApplication *>(QCoreApplication::instance())) {
-+        m_background.reset(new BackgroundWindow(this));
-+    }
-+}
-+
-+AbstractLocker::~AbstractLocker()
-+{
-+}
-+
-+void AbstractLocker::emergencyShow()
-+{
-+    if (m_background.isNull()) {
-+        return;
-+    }
-+    m_background->emergencyShow();
-+}
-+
-+void AbstractLocker::addAllowedWindow(quint32 windows)
-+{
-+    Q_UNUSED(windows);
-+}
-+
-+}
-+
-+#include "moc_abstractlocker.cpp"
-diff --git a/abstractlocker.h b/abstractlocker.h
-new file mode 100644
-index 0000000..047034c
---- /dev/null
-+++ b/abstractlocker.h
-@@ -0,0 +1,78 @@
-+/*
-+    SPDX-FileCopyrightText: 1999 Martin R. Jones <mjones@kde.org>
-+    SPDX-FileCopyrightText: 2002 Luboš Luňák <l.lunak@kde.org>
-+    SPDX-FileCopyrightText: 2003 Oswald Buddenhagen <ossi@kde.org>
-+    SPDX-FileCopyrightText: 2008 Chani Armitage <chanika@gmail.com>
-+    SPDX-FileCopyrightText: 2011 Martin Gräßlin <mgraesslin@kde.org>
-+    SPDX-FileCopyrightText: 2015 Bhushan Shah <bhush94@gmail.com>
-+
-+SPDX-License-Identifier: GPL-2.0-or-later
-+*/
-+
-+#pragma once
-+
-+#include <QObject>
-+#include <QRasterWindow>
-+
-+class GlobalAccel;
-+
-+namespace ScreenLocker
-+{
-+class AbstractLocker;
-+
-+class BackgroundWindow : public QRasterWindow
-+{
-+    Q_OBJECT
-+public:
-+    explicit BackgroundWindow(AbstractLocker *lock);
-+    ~BackgroundWindow() override;
-+
-+    void emergencyShow();
-+
-+protected:
-+    void paintEvent(QPaintEvent *) override;
-+
-+private:
-+    AbstractLocker *m_lock;
-+    bool m_greeterFailure = false;
-+};
-+
-+class AbstractLocker : public QObject
-+{
-+    Q_OBJECT
-+public:
-+    explicit AbstractLocker(QObject *parent);
-+    ~AbstractLocker() override;
-+
-+    virtual void showLockWindow() = 0;
-+    virtual void hideLockWindow() = 0;
-+
-+    virtual void addAllowedWindow(quint32 window);
-+
-+    void setGlobalAccel(GlobalAccel *ga)
-+    {
-+        m_globalAccel = ga;
-+    }
-+
-+    void emergencyShow();
-+
-+Q_SIGNALS:
-+    void userActivity();
-+    void lockWindowShown();
-+
-+protected:
-+    virtual void stayOnTop() = 0;
-+
-+    GlobalAccel *globalAccel()
-+    {
-+        return m_globalAccel;
-+    }
-+    QScopedPointer<BackgroundWindow> m_background;
-+
-+private:
-+    GlobalAccel *m_globalAccel = nullptr;
-+
-+    friend class BackgroundWindow;
-+};
-+
-+}
-diff --git a/autotests/CMakeLists.txt b/autotests/CMakeLists.txt
-index d7138ee..0689fb1 100644
---- a/autotests/CMakeLists.txt
-+++ b/autotests/CMakeLists.txt
-@@ -34,3 +34,44 @@ set(ksmserver-pamTest-environment
- )
- set_tests_properties(ksmserver-pamTest PROPERTIES ENVIRONMENT "${ksmserver-pamTest-environment}")
- ecm_mark_as_test(pamTest)
-+#######################################
-+# KeyboardGrabber
-+#######################################
-+add_executable(keyboardGrabber keyboardgrabber.cpp)
-+target_link_libraries(keyboardGrabber Qt::Core XCB::XCB)
-+ecm_mark_as_test(keyboardGrabber)
-+
-+#######################################
-+# PointerGrabber
-+#######################################
-+add_executable(pointerGrabber pointergrabber.cpp)
-+target_link_libraries(pointerGrabber Qt::Core XCB::XCB)
-+ecm_mark_as_test(pointerGrabber)
-+
-+#######################################
-+# LockWindowTest
-+#######################################
-+set(x11LockerTest_SRCS
-+    x11lockertest.cpp
-+    ../x11locker.cpp
-+    ../globalaccel.cpp
-+    ../abstractlocker.cpp
-+    ../kscreenlocker_logging.cpp
-+)
-+
-+add_executable(x11LockerTest ${x11LockerTest_SRCS})
-+target_link_libraries(x11LockerTest
-+    KF6::GlobalAccel
-+    KF6::I18n
-+    KF6::WindowSystem
-+    Qt::Test
-+    Qt::Widgets
-+    X11::X11
-+    XCB::XCB
-+    XCB::KEYSYMS
-+)
-+
-+target_link_libraries(x11LockerTest Qt::GuiPrivate)
-+
-+add_test(NAME ksmserver-x11LockerTest COMMAND x11LockerTest)
-+ecm_mark_as_test(x11LockerTest)
-diff --git a/autotests/keyboardgrabber.cpp b/autotests/keyboardgrabber.cpp
-new file mode 100644
-index 0000000..7fc5650
---- /dev/null
-+++ b/autotests/keyboardgrabber.cpp
-@@ -0,0 +1,53 @@
-+/*
-+SPDX-FileCopyrightText: 2014 Martin Gräßlin <mgraesslin@kde.org>
-+
-+SPDX-License-Identifier: GPL-2.0-or-later
-+*/
-+#include <QCoreApplication>
-+#include <xcb/xcb.h>
-+
-+xcb_screen_t *defaultScreen(xcb_connection_t *c, int screen)
-+{
-+    for (auto it = xcb_setup_roots_iterator(xcb_get_setup(c)); it.rem; --screen, xcb_screen_next(&it)) {
-+        if (screen == 0) {
-+            return it.data;
-+        }
-+    }
-+
-+    return nullptr;
-+}
-+
-+xcb_window_t rootWindow(xcb_connection_t *c, int screen)
-+{
-+    xcb_screen_t *s = defaultScreen(c, screen);
-+    if (!s) {
-+        return XCB_WINDOW_NONE;
-+    }
-+    return s->root;
-+}
-+
-+/**
-+ * This app grabs the keyboard from X.
-+ * It is used from ksldtest to verify we report if grabbing failed when the keyboard has been grabbed by another
-+ * X Client. It needs to be another application, otherwise the grab cannot fail.
-+ **/
-+int main(int argc, char **argv)
-+{
-+    QCoreApplication app(argc, argv);
-+
-+    // connect to xcb
-+    int screen = 0;
-+    xcb_connection_t *c = xcb_connect(nullptr, &screen);
-+    Q_ASSERT(c);
-+
-+    xcb_grab_keyboard(c, 1, rootWindow(c, screen), XCB_CURRENT_TIME, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
-+    xcb_flush(c);
-+
-+    const int exitCode = app.exec();
-+
-+    xcb_ungrab_keyboard(c, XCB_CURRENT_TIME);
-+    xcb_flush(c);
-+    xcb_disconnect(c);
-+
-+    return exitCode;
-+}
-diff --git a/autotests/pointergrabber.cpp b/autotests/pointergrabber.cpp
-new file mode 100644
-index 0000000..19ee034
---- /dev/null
-+++ b/autotests/pointergrabber.cpp
-@@ -0,0 +1,54 @@
-+/*
-+SPDX-FileCopyrightText: 2014 Martin Gräßlin <mgraesslin@kde.org>
-+
-+SPDX-License-Identifier: GPL-2.0-or-later
-+*/
-+#include <QCoreApplication>
-+#include <xcb/xcb.h>
-+
-+xcb_screen_t *defaultScreen(xcb_connection_t *c, int screen)
-+{
-+    for (auto it = xcb_setup_roots_iterator(xcb_get_setup(c)); it.rem; --screen, xcb_screen_next(&it)) {
-+        if (screen == 0) {
-+            return it.data;
-+        }
-+    }
-+
-+    return nullptr;
-+}
-+
-+xcb_window_t rootWindow(xcb_connection_t *c, int screen)
-+{
-+    xcb_screen_t *s = defaultScreen(c, screen);
-+    if (!s) {
-+        return XCB_WINDOW_NONE;
-+    }
-+    return s->root;
-+}
-+
-+/**
-+ * This app grabs the pointer from X.
-+ * It is used from ksldtest to verify we report if grabbing failed when the pointer has been grabbed by another
-+ * X Client. It needs to be another application, otherwise the grab cannot fail.
-+ **/
-+int main(int argc, char **argv)
-+{
-+    QCoreApplication app(argc, argv);
-+
-+    // connect to xcb
-+    int screen = 0;
-+    xcb_connection_t *c = xcb_connect(nullptr, &screen);
-+    Q_ASSERT(c);
-+
-+    const uint8_t events = XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | XCB_EVENT_MASK_POINTER_MOTION;
-+    xcb_grab_pointer(c, 1, rootWindow(c, screen), events, XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC, XCB_WINDOW_NONE, XCB_CURSOR_NONE, XCB_CURRENT_TIME);
-+    xcb_flush(c);
-+
-+    const int exitCode = app.exec();
-+
-+    xcb_ungrab_pointer(c, XCB_CURRENT_TIME);
-+    xcb_flush(c);
-+    xcb_disconnect(c);
-+
-+    return exitCode;
-+}
-diff --git a/autotests/x11lockertest.cpp b/autotests/x11lockertest.cpp
-new file mode 100644
-index 0000000..7c0e0a1
---- /dev/null
-+++ b/autotests/x11lockertest.cpp
-@@ -0,0 +1,261 @@
-+/*
-+SPDX-FileCopyrightText: 2014 Martin Gräßlin <mgraesslin@kde.org>
-+SPDX-FileCopyrightText: 2015 Bhushan Shah <bhush94@gmail.com>
-+
-+SPDX-License-Identifier: GPL-2.0-or-later
-+*/
-+// own
-+#include "../x11locker.h"
-+// KDE Frameworks
-+#include <KWindowSystem>
-+// Qt
-+#include <QTest>
-+#include <QWindow>
-+#include <private/qtx11extras_p.h>
-+// xcb
-+#include <xcb/xcb.h>
-+
-+template<typename T>
-+using ScopedCPointer = QScopedPointer<T, QScopedPointerPodDeleter>;
-+
-+class LockWindowTest : public QObject
-+{
-+    Q_OBJECT
-+private Q_SLOTS:
-+    void initTestCase();
-+    void testBlankScreen();
-+    void testEmergencyShow();
-+};
-+
-+xcb_screen_t *defaultScreen()
-+{
-+    int screen = QX11Info::appScreen();
-+    for (xcb_screen_iterator_t it = xcb_setup_roots_iterator(xcb_get_setup(QX11Info::connection())); it.rem; --screen, xcb_screen_next(&it)) {
-+        if (screen == 0) {
-+            return it.data;
-+        }
-+    }
-+    return nullptr;
-+}
-+
-+bool isColored(const QColor color, const int x, const int y, const int width, const int height)
-+{
-+    xcb_connection_t *c = QX11Info::connection();
-+    const auto cookie = xcb_get_image(c, XCB_IMAGE_FORMAT_Z_PIXMAP, QX11Info::appRootWindow(), x, y, width, height, ~0);
-+    ScopedCPointer<xcb_get_image_reply_t> xImage(xcb_get_image_reply(c, cookie, nullptr));
-+    if (xImage.isNull()) {
-+        return false;
-+    }
-+
-+    // this operates on the assumption that X server default depth matches Qt's image format
-+    QImage image(xcb_get_image_data(xImage.data()), width, height, xcb_get_image_data_length(xImage.data()) / height, QImage::Format_ARGB32_Premultiplied);
-+
-+    for (int i = 0; i < image.width(); i++) {
-+        for (int j = 0; j < image.height(); j++) {
-+            if (QColor(image.pixel(i, j)) != color) {
-+                return false;
-+            }
-+        }
-+    }
-+    return true;
-+}
-+
-+bool isBlack()
-+{
-+    xcb_screen_t *screen = defaultScreen();
-+    const int width = screen->width_in_pixels;
-+    const int height = screen->height_in_pixels;
-+
-+    return isColored(Qt::black, 0, 0, width, height);
-+}
-+
-+xcb_atom_t screenLockerAtom()
-+{
-+    const QByteArray atomName = QByteArrayLiteral("_KDE_SCREEN_LOCKER");
-+    xcb_connection_t *c = QX11Info::connection();
-+    const auto cookie = xcb_intern_atom(c, false, atomName.length(), atomName.constData());
-+    ScopedCPointer<xcb_intern_atom_reply_t> atom(xcb_intern_atom_reply(c, cookie, nullptr));
-+    if (atom.isNull()) {
-+        return XCB_ATOM_NONE;
-+    }
-+    return atom->atom;
-+}
-+
-+void LockWindowTest::initTestCase()
-+{
-+    QCoreApplication::setAttribute(Qt::AA_ForceRasterWidgets);
-+}
-+
-+void LockWindowTest::testBlankScreen()
-+{
-+    if (!KWindowSystem::isPlatformX11()) {
-+        QSKIP("test requires X11");
-+    }
-+
-+    // create and show a dummy window to ensure the background doesn't start as black
-+    QWidget dummy;
-+    dummy.setWindowFlags(Qt::X11BypassWindowManagerHint);
-+    QPalette p;
-+    p.setColor(QPalette::Window, Qt::red);
-+    dummy.setAutoFillBackground(true);
-+    dummy.setPalette(p);
-+    dummy.setGeometry(0, 0, 100, 100);
-+    dummy.show();
-+    xcb_flush(QX11Info::connection());
-+
-+    // Lets wait till it gets shown
-+    QTest::qWait(1000);
-+
-+    // Verify that red window is shown
-+    QVERIFY(isColored(Qt::red, 0, 0, 100, 100));
-+
-+    ScreenLocker::X11Locker lockWindow;
-+    lockWindow.showLockWindow();
-+
-+    // the screen used to be blanked once the first lock window gets mapped, so let's create one
-+    QWindow fakeWindow;
-+    fakeWindow.setFlags(Qt::X11BypassWindowManagerHint);
-+    // it's on purpose outside the visual area
-+    fakeWindow.setGeometry(-1, -1, 1, 1);
-+    fakeWindow.create();
-+    xcb_atom_t atom = screenLockerAtom();
-+    QVERIFY(atom != XCB_ATOM_NONE);
-+    xcb_connection_t *c = QX11Info::connection();
-+    xcb_change_property(c, XCB_PROP_MODE_REPLACE, fakeWindow.winId(), atom, atom, 32, 0, nullptr);
-+    xcb_flush(c);
-+    fakeWindow.show();
-+
-+    // give it time to be shown
-+    QTest::qWait(1000);
-+
-+    // now lets try to get a screen grab and verify it's not yet black
-+    QVERIFY(!isBlack());
-+
-+    // nowadays we need to pass the window id to the lock window
-+    lockWindow.addAllowedWindow(fakeWindow.winId());
-+
-+    // give it time to be shown
-+    QTest::qWait(1000);
-+
-+    // now lets try to get a screen grab and verify it's black
-+    QVERIFY(isBlack());
-+    dummy.hide();
-+
-+    // destroying the fakeWindow should not remove the blanked screen
-+    fakeWindow.destroy();
-+    QTest::qWait(1000);
-+    QVERIFY(isBlack());
-+
-+    // let's create another window and try to raise it above the lockWindow
-+    // using a QWidget to get proper content which won't be black
-+    QWidget widgetWindow;
-+    widgetWindow.setGeometry(10, 10, 100, 100);
-+    QPalette p1;
-+    p1.setColor(QPalette::Window, Qt::blue);
-+    widgetWindow.setAutoFillBackground(true);
-+    widgetWindow.setPalette(p1);
-+    widgetWindow.show();
-+    const uint32_t values[] = {XCB_STACK_MODE_ABOVE};
-+    xcb_configure_window(c, widgetWindow.winId(), XCB_CONFIG_WINDOW_STACK_MODE, values);
-+    xcb_flush(c);
-+    QTest::qWait(1000);
-+    QVERIFY(isBlack());
-+
-+    lockWindow.hideLockWindow();
-+}
-+
-+void LockWindowTest::testEmergencyShow()
-+{
-+    if (!KWindowSystem::isPlatformX11()) {
-+        QSKIP("test requires X11");
-+    }
-+
-+    QWidget dummy;
-+    dummy.setWindowFlags(Qt::X11BypassWindowManagerHint);
-+    QPalette p;
-+    p.setColor(QPalette::Window, Qt::red);
-+    dummy.setAutoFillBackground(true);
-+    dummy.setPalette(p);
-+    dummy.setGeometry(0, 0, 100, 100);
-+    dummy.show();
-+    xcb_flush(QX11Info::connection());
-+
-+    // Lets wait till it gets shown
-+    QTest::qWait(1000);
-+
-+    // Verify that red window is shown
-+    QVERIFY(isColored(Qt::red, 0, 0, 100, 100));
-+
-+    qputenv("KSLD_TESTMODE", QByteArrayLiteral("true"));
-+
-+    ScreenLocker::X11Locker lockWindow;
-+    lockWindow.showLockWindow();
-+
-+    QTest::qWait(1000);
-+
-+    // the screen used to be blanked once the first lock window gets mapped, so let's create one
-+    QWindow fakeWindow;
-+    fakeWindow.setFlags(Qt::X11BypassWindowManagerHint);
-+    // it's on purpose outside the visual area
-+    fakeWindow.setGeometry(-1, -1, 1, 1);
-+    fakeWindow.create();
-+    xcb_atom_t atom = screenLockerAtom();
-+    QVERIFY(atom != XCB_ATOM_NONE);
-+    xcb_connection_t *c = QX11Info::connection();
-+    xcb_change_property(c, XCB_PROP_MODE_REPLACE, fakeWindow.winId(), atom, atom, 32, 0, nullptr);
-+    xcb_flush(c);
-+    fakeWindow.show();
-+
-+    // nowadays we need to pass the window id to the lock window
-+    lockWindow.addAllowedWindow(fakeWindow.winId());
-+
-+    QTest::qWait(1000);
-+
-+    lockWindow.emergencyShow();
-+
-+    QTest::qWait(1000);
-+    xcb_flush(c);
-+
-+    xcb_screen_t *screen = defaultScreen();
-+    const int width = screen->width_in_pixels;
-+    const int height = screen->height_in_pixels;
-+
-+    const auto cookie = xcb_get_image(c, XCB_IMAGE_FORMAT_Z_PIXMAP, QX11Info::appRootWindow(), 0, 0, width, height, ~0);
-+    ScopedCPointer<xcb_get_image_reply_t> xImage(xcb_get_image_reply(c, cookie, nullptr));
-+
-+    QVERIFY(!xImage.isNull());
-+
-+    // this operates on the assumption that X server default depth matches Qt's image format
-+    QImage image(xcb_get_image_data(xImage.data()), width, height, xcb_get_image_data_length(xImage.data()) / height, QImage::Format_ARGB32_Premultiplied);
-+
-+    bool isColored = false;
-+    int blackPixelCount = 0;
-+    int whitePixelCount = 0;
-+
-+    // This verifies that,
-+    // - there is at least one white and one black pixel
-+    // - there is no other colored pixel
-+    QColor color;
-+    for (int i = 0; i < image.width(); i++) {
-+        for (int j = 0; j < image.height(); j++) {
-+            color = QColor(image.pixel(i, j));
-+            if (color == Qt::black) {
-+                blackPixelCount++;
-+            } else if (color == Qt::white) {
-+                whitePixelCount++;
-+            } else {
-+                isColored = true;
-+                break;
-+            }
-+        }
-+    }
-+
-+    QVERIFY(!isColored);
-+    QVERIFY(blackPixelCount > 0);
-+    QVERIFY(whitePixelCount > 0);
-+
-+    lockWindow.hideLockWindow();
-+}
-+
-+QTEST_MAIN(LockWindowTest)
-+#include "x11lockertest.moc"
 diff --git a/config-unix.h.cmake b/config-unix.h.cmake
-index 0dda7b6..dc244bf 100644
+index 0dda7b65..dc244bf5 100644
 --- a/config-unix.h.cmake
 +++ b/config-unix.h.cmake
 @@ -1,2 +1,4 @@
@@ -760,7 +88,7 @@ index 0dda7b6..dc244bf 100644
 +
 +#cmakedefine01 X11_Xinput_FOUND
 diff --git a/globalaccel.cpp b/globalaccel.cpp
-index 2eb05ac..b4b5630 100644
+index 2eb05ac9..b4b56307 100644
 --- a/globalaccel.cpp
 +++ b/globalaccel.cpp
 @@ -15,6 +15,11 @@ SPDX-License-Identifier: GPL-2.0-or-later
@@ -884,7 +212,7 @@ index 2eb05ac..b4b5630 100644
 +
  #include "moc_globalaccel.cpp"
 diff --git a/globalaccel.h b/globalaccel.h
-index bab0d7a..b6fe5d2 100644
+index bab0d7a8..b6fe5d26 100644
 --- a/globalaccel.h
 +++ b/globalaccel.h
 @@ -13,6 +13,9 @@ SPDX-License-Identifier: GPL-2.0-or-later
@@ -918,7 +246,7 @@ index bab0d7a..b6fe5d2 100644
 +    xcb_key_symbols_t *m_keySymbols = nullptr;
  };
 diff --git a/greeter/CMakeLists.txt b/greeter/CMakeLists.txt
-index 49c27af..82c0dc8 100644
+index 49c27af9..82c0dc8c 100644
 --- a/greeter/CMakeLists.txt
 +++ b/greeter/CMakeLists.txt
 @@ -79,6 +79,8 @@ target_link_libraries(kscreenlocker_greet PRIVATE
@@ -931,7 +259,7 @@ index 49c27af..82c0dc8 100644
      KF6::ScreenDpms
  )
 diff --git a/greeter/greeterapp.cpp b/greeter/greeterapp.cpp
-index ec4283b..4778b9e 100644
+index ec4283b1..96361869 100644
 --- a/greeter/greeterapp.cpp
 +++ b/greeter/greeterapp.cpp
 @@ -55,6 +55,13 @@ SPDX-License-Identifier: GPL-2.0-or-later
@@ -969,7 +297,7 @@ index ec4283b..4778b9e 100644
  // App
  UnlockApp::UnlockApp(int &argc, char **argv)
      : QGuiApplication(argc, argv)
-@@ -173,6 +194,14 @@ UnlockApp::UnlockApp(int &argc, char **argv)
+@@ -173,6 +194,10 @@ UnlockApp::UnlockApp(int &argc, char **argv)
      state->init(this);
  
      initialize();
@@ -977,14 +305,10 @@ index ec4283b..4778b9e 100644
 +    if (KWindowSystem::isPlatformX11()) {
 +        installNativeEventFilter(new FocusOutEventFilter);
 +    }
-+
-+    if (KWindowSystem::isPlatformX11()) {
-+        installNativeEventFilter(new FocusOutEventFilter);
-+    }
  }
  
  UnlockApp::~UnlockApp()
-@@ -308,7 +337,11 @@ QQuickView *UnlockApp::createViewForScreen(QScreen *screen)
+@@ -308,7 +333,11 @@ QQuickView *UnlockApp::createViewForScreen(QScreen *screen)
      view->engine()->setNetworkAccessManagerFactory(new NoAccessNetworkAccessManagerFactory);
  
      if (!m_testing) {
@@ -997,7 +321,7 @@ index ec4283b..4778b9e 100644
      }
  
      // engine stuff
-@@ -533,6 +566,29 @@ void UnlockApp::lockImmediately()
+@@ -533,6 +562,29 @@ void UnlockApp::lockImmediately()
  
  bool UnlockApp::eventFilter(QObject *obj, QEvent *event)
  {
@@ -1028,7 +352,7 @@ index ec4283b..4778b9e 100644
          if (m_views.contains(obj)) {
              Q_EMIT viewEntered(qobject_cast<QQuickView *>(obj));
 diff --git a/greeter/main.cpp b/greeter/main.cpp
-index 363f3c3..944d4b3 100644
+index 363f3c38..944d4b38 100644
 --- a/greeter/main.cpp
 +++ b/greeter/main.cpp
 @@ -66,6 +66,14 @@ int main(int argc, char *argv[])
@@ -1047,7 +371,7 @@ index 363f3c3..944d4b3 100644
      qputenv("KDE_HOME_READONLY", "1");
      // Kwin will re-lock if it restarts, reconnecting would leave us with two greeters but only one functional
 diff --git a/ksldapp.cpp b/ksldapp.cpp
-index 2e83b2a..2bd535e 100644
+index 479b13db..c73ed325 100644
 --- a/ksldapp.cpp
 +++ b/ksldapp.cpp
 @@ -13,6 +13,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
@@ -1092,12 +416,10 @@ index 2e83b2a..2bd535e 100644
  void KSldApp::cleanUp()
  {
      qCDebug(KSCREENLOCKER) << "Cleaning up";
-@@ -95,18 +110,67 @@ void KSldApp::cleanUp()
-         m_lockProcess->terminate();
-     }
+@@ -97,18 +112,65 @@ void KSldApp::cleanUp()
      delete m_lockProcess;
-+    delete m_lockWindow;
-+    m_lockWindow = nullptr;
+     delete m_lockWindow;
+     m_lockWindow = nullptr;
 +
 +    // Restore X screensaver parameters
 +    XSetScreenSaver(X11Info::display(), s_XTimeout, s_XInterval, s_XBlanking, s_XExposures);
@@ -1160,7 +482,7 @@ index 2e83b2a..2bd535e 100644
      // Global keys
      if (KAuthorized::authorizeAction(QStringLiteral("lock_screen"))) {
          qCDebug(KSCREENLOCKER) << "Configuring Lock Action";
-@@ -260,7 +324,6 @@ void KSldApp::initialize()
+@@ -265,7 +327,6 @@ void KSldApp::initialize()
              lock(EstablishLock::Immediate);
          }
      });
@@ -1168,7 +490,7 @@ index 2e83b2a..2bd535e 100644
      m_globalAccel = new GlobalAccel(this);
  
      // fallback for non-logind systems:
-@@ -332,6 +395,11 @@ void KSldApp::lock(EstablishLock establishLock)
+@@ -337,6 +398,11 @@ void KSldApp::lock(EstablishLock establishLock)
  
      Q_EMIT aboutToLock();
  
@@ -1180,15 +502,7 @@ index 2e83b2a..2bd535e 100644
      KNotification::event(QStringLiteral("locked"), i18n("Screen locked"), QPixmap(), KNotification::CloseOnTimeout, QStringLiteral("ksmserver"));
  
      s_lockProcessRequestedExit = false;
-@@ -340,6 +408,7 @@ void KSldApp::lock(EstablishLock establishLock)
-     m_lockedTimer.restart();
- 
-     setForceSoftwareRendering(false);
-+    showLockWindow();
-     // start unlock screen process
-     startLockProcess(establishLock);
- 
-@@ -352,10 +421,154 @@ void KSldApp::lock(EstablishLock establishLock)
+@@ -358,10 +424,151 @@ void KSldApp::lock(EstablishLock establishLock)
      }
  }
  
@@ -1337,13 +651,10 @@ index 2e83b2a..2bd535e 100644
 +        }
 +#endif
 +    }
-+    hideLockWindow();
-+    delete m_lockWindow;
-+    m_lockWindow = nullptr;
-     m_lockState = Unlocked;
-     m_lockedTimer.invalidate();
-     m_greeterCrashedCounter = 0;
-@@ -386,7 +599,7 @@ void KSldApp::startLockProcess(EstablishLock establishLock)
+     hideLockWindow();
+     delete m_lockWindow;
+     m_lockWindow = nullptr;
+@@ -395,7 +602,7 @@ void KSldApp::startLockProcess(EstablishLock establishLock)
  
      QProcessEnvironment env = m_greeterEnv;
  
@@ -1352,50 +663,27 @@ index 2e83b2a..2bd535e 100644
          int socket = dup(m_waylandFd);
          if (socket >= 0) {
              env.insert(QStringLiteral("WAYLAND_SOCKET"), QString::number(socket));
-@@ -431,6 +644,42 @@ void KSldApp::userActivity()
-     if (isGraceTime() || !m_requirePassword) {
-         unlock();
-     }
-+    if (m_lockWindow) {
-+        Q_EMIT m_lockWindow->userActivity();
-+    }
-+}
-+
-+void KSldApp::showLockWindow()
-+{
-+    qCDebug(KSCREENLOCKER) << "Showing lock window";
-+
-+    if (!m_lockWindow) {
-+        qCDebug(KSCREENLOCKER) << "Creating lock window";
-+
+@@ -452,6 +659,9 @@ void KSldApp::showLockWindow()
+     if (!m_lockWindow) {
+         qCDebug(KSCREENLOCKER) << "Creating lock window";
+ 
 +        if (m_isX11) {
 +            m_lockWindow = new X11Locker(this);
 +        }
-+        if (!m_lockWindow) {
-+            return;
-+        }
-+        m_lockWindow->setGlobalAccel(m_globalAccel);
-+        connect(m_lockWindow, &AbstractLocker::userActivity, this, &KSldApp::userActivity, Qt::QueuedConnection);
-+    }
-+    m_lockWindow->showLockWindow();
+         if (!m_lockWindow) {
+             return;
+         }
+@@ -459,6 +669,9 @@ void KSldApp::showLockWindow()
+         connect(m_lockWindow, &AbstractLocker::userActivity, this, &KSldApp::userActivity, Qt::QueuedConnection);
+     }
+     m_lockWindow->showLockWindow();
 +    if (m_isX11) {
 +        XSync(X11Info::display(), False);
 +    }
-+}
-+
-+void KSldApp::hideLockWindow()
-+{
-+    if (!m_lockWindow) {
-+        qCDebug(KSCREENLOCKER) << "No lock window to hide";
-+        return;
-+    }
-+
-+    qCDebug(KSCREENLOCKER) << "Hiding lock window";
-+    m_lockWindow->hideLockWindow();
  }
  
- uint KSldApp::activeTime() const
-@@ -492,6 +741,9 @@ void KSldApp::updateIdleTimeout()
+ void KSldApp::hideLockWindow()
+@@ -531,6 +744,9 @@ void KSldApp::updateIdleTimeout()
          m_idleId = 0;
      } else if (!hasTimeout && !inhibited && timeoutConfigured) {
          std::chrono::duration<double, std::chrono::minutes::period> timeout(KScreenSaverSettings::timeout());
@@ -1405,7 +693,7 @@ index 2e83b2a..2bd535e 100644
          m_idleId = KIdleTime::instance()->addIdleTimeout(std::chrono::duration_cast<std::chrono::milliseconds>(timeout));
      }
  }
-@@ -515,7 +767,9 @@ void KSldApp::setGreeterEnvironment(const QProcessEnvironment &env)
+@@ -554,7 +770,9 @@ void KSldApp::setGreeterEnvironment(const QProcessEnvironment &env)
      qCDebug(KSCREENLOCKER) << "Setting greeter environment";
  
      m_greeterEnv = env;
@@ -1417,18 +705,10 @@ index 2e83b2a..2bd535e 100644
  
  bool KSldApp::event(QEvent *event)
 diff --git a/ksldapp.h b/ksldapp.h
-index 44cfa55..df6a839 100644
+index b34daa22..df6a839c 100644
 --- a/ksldapp.h
 +++ b/ksldapp.h
-@@ -22,6 +22,7 @@ class PowerManagementInhibition;
- 
- namespace ScreenLocker
- {
-+class AbstractLocker;
- 
- /**
-  * Enum for the different ways to establish a lock.
-@@ -272,6 +273,20 @@ private Q_SLOTS:
+@@ -273,6 +273,20 @@ private Q_SLOTS:
      void solidSuspend();
  
  private:
@@ -1449,26 +729,7 @@ index 44cfa55..df6a839 100644
      /**
       * @brief Starts the lock process.
       *
-@@ -302,6 +317,9 @@ private:
- 
-     void updateIdleTimeout();
- 
-+    void showLockWindow();
-+    void hideLockWindow();
-+
-     /**
-      * @brief The current state of the lock.
-      */
-@@ -317,6 +335,8 @@ private:
-      **/
-     std::unique_ptr<EmergencyWindow> m_emergencyLockWindow;
- 
-+    AbstractLocker *m_lockWindow = nullptr;
-+
-     /**
-      * Timer to measure how long the screen is locked.
-      * This information is required by DBus Interface.
-@@ -362,11 +382,26 @@ private:
+@@ -368,11 +382,26 @@ private:
       */
      GlobalAccel *m_globalAccel = nullptr;
  
@@ -1497,7 +758,7 @@ index 44cfa55..df6a839 100644
       */
 diff --git a/x11info.h b/x11info.h
 new file mode 100644
-index 0000000..f1e68dc
+index 00000000..f1e68dc3
 --- /dev/null
 +++ b/x11info.h
 @@ -0,0 +1,37 @@
@@ -1540,7 +801,7 @@ index 0000000..f1e68dc
 +}
 diff --git a/x11locker.cpp b/x11locker.cpp
 new file mode 100644
-index 0000000..0058ff1
+index 00000000..0058ff1f
 --- /dev/null
 +++ b/x11locker.cpp
 @@ -0,0 +1,573 @@
@@ -2119,7 +1380,7 @@ index 0000000..0058ff1
 +#include "moc_x11locker.cpp"
 diff --git a/x11locker.h b/x11locker.h
 new file mode 100644
-index 0000000..d320f0a
+index 00000000..d320f0ae
 --- /dev/null
 +++ b/x11locker.h
 @@ -0,0 +1,56 @@
@@ -2179,6 +1440,3 @@ index 0000000..d320f0a
 +    WId m_focusedLockWindow;
 +};
 +}
--- 
-2.56.0
-
