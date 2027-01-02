@@ -1,10 +1,38 @@
+# FIXME: /usr/bin/ld: widget_helper_rust/libtwidget_helper_ffi.a: error adding
+# symbols: file format not recognized
+# Disable the Rust part of the linker-plugin-lto to avoid mixing GCC and LLVM
+# IR.
+#
+# FIXME: disabling debuginfo due to relocation failure
+# /usr/lib/libtdesktop_rust.a(wallet_engine.wallet_engine.df953643fabcd54e-cgu.0.rcgu.o):(.debug_aranges+0x6):
+# relocation truncated to fit: R_X86_64_32 against `.debug_info'
+abinfo "Disabling linker-plugin-lto debuginfo for Rust libraries ..."
+export RUSTFLAGS="${RUSTFLAGS} -Clinker-plugin-lto=n -Cdebuginfo=none"
+
+# FIXME: relocation truncated to fit: R_X86_64_32 against `.debug_info'
+abinfo "Setting -gdwarf-5 -gdwarf64 to allow large debug information ..."
+export CFLAGS="${CFLAGS} -gdwarf-5 -gdwarf64"
+export CXXFLAGS="${CXXFLAGS} -gdwarf-5 -gdwarf64"
+
+(
+    abinfo "Patching tg_owt ..."
+    cd "$SRCDIR"/../tg_owt
+    ab_apply_patches "$SRCDIR"/autobuild/patches/*.owt.deferred
+
+    if ab_match_arch loongarch64; then
+        abinfo "Patching libyuv in tg_owt ..."
+        cd "$SRCDIR"/../tg_owt/src/third_party/libyuv
+        ab_apply_patches "$SRCDIR"/autobuild/patches/*.owt.libyuv.deferred
+    fi
+)
+
 # Version-bound to this release, so bundled statically.
 abinfo "Building and installing tg_owt ..."
 (
     export SRCDIR="$SRCDIR"/../tg_owt
     export BLDDIR="$SRCDIR"/abbuild
     export PKGDIR=/
-    export CMAKE_AFTER=('-DBUILD_SHARED_LIBS=OFF')
+    export CMAKE_AFTER=('-DBUILD_SHARED_LIBS=OFF' '-DTG_OWT_DLOPEN_PIPEWIRE=OFF')
     build_cmakeninja_configure
     build_cmakeninja_build
     build_cmakeninja_install
@@ -22,3 +50,59 @@ abinfo "Building and installing tde2e ..."
     build_cmakeninja_build
     build_cmakeninja_install
 )
+
+abinfo "Patching wallet-engine from Telegram Desktop patchset ..."
+cd "$SRCDIR"/../wallet-engine
+ab_apply_patches "$SRCDIR"/../patches/wallet-engine.patch
+
+if ab_match_arch loongson3; then
+    # FIXME: wallet-engine FTBFS on loongson3
+    # wallet-engine/bindgen/cpp/Cargo.lock pins Goblin 0.8.2, which misreads
+    # MIPS64EL relocations. Once upstream picks up m4b/goblin#519 (0.10.6),
+    # verify binding generation on loongson3 without the backport, then remove
+    # this block, both deferred patches, and the Goblin source from spec.
+    #
+    # thread 'main' (10243) panicked at bindgen/src/main.rs:49:10:
+    # called `Result::unwrap()` on an `Err` value: Failed to generate bindings using library mode
+    #
+    # Caused by:
+    #     0: finding components in '/var/cache/acbs/build/acbs.k11rrijn/wallet-engine/target/bindings-host/release/libwallet_engine.so'
+    #     1: type is too big (16106127384) for 5237912
+    #     2: type is too big (16106127384) for 5237912
+    abinfo "Backporting goblin#519 for MIPS64EL in the C++ binding generator ..."
+    ab_apply_patches "$SRCDIR"/autobuild/patches/*.wallet.deferred
+    cd "$SRCDIR"/../goblin
+    ab_apply_patches "$SRCDIR"/autobuild/patches/*.goblin.deferred
+fi
+
+abinfo "Building tdesktop_rust ..."
+# Upstream's Cargo.toml resolves all six crates relative to this directory.
+cd "$SRCDIR"/..
+mkdir -p tdesktop_rust/src
+cp patches/tdesktop_rust/Cargo.{toml,lock} tdesktop_rust/
+cp "$SRCDIR"/autobuild/lib.rs tdesktop_rust/src/
+cd tdesktop_rust
+rust_target="$PWD/target"
+cargo rustc --target-dir "$rust_target" --locked --lib --release \
+	--crate-type staticlib --crate-type cdylib \
+	-- --print native-static-libs
+
+abinfo "Installing tdesktop_rust ..."
+install -Dvm644 "$rust_target"/release/libtdesktop_rust.a \
+    -t /usr/lib/
+
+abinfo "Installing tdesktop_rust dependency headers ..."
+for lib in tlottie tinyasr tinylid tmath tmarkdown; do
+    install -Dvm644 "$SRCDIR/../$lib/include/$lib.h" -t "/usr/include/$lib/"
+done
+cp -av "$SRCDIR"/../tmath/replay/. /usr/include/tmath/
+cargo run --manifest-path "$SRCDIR"/../wallet-engine/bindgen/cpp/bindgen/Cargo.toml --locked -- \
+	--library --out-dir /usr/include/wallet_engine/ \
+	"$rust_target"/release/libtdesktop_rust.so
+
+cd "$SRCDIR"
+
+if ab_match_arch riscv64; then
+    abinfo "Injecting -pthread and -latomic for RISCV64..."
+    export LDFLAGS="${LDFLAGS} -pthread -latomic"
+fi
