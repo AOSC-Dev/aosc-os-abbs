@@ -1,0 +1,880 @@
+From c89d6b73818580d40f83ecd33848dd23b888f135 Mon Sep 17 00:00:00 2001
+From: Binbin Zhou <zhoubinbin@loongson.cn>
+Date: Mon, 28 Dec 2026 15:32:34 +0800
+Subject: [PATCH 214/626] FROMLIST: can: loongson_canfd: Add RXDMA support
+
+Add optional RX DMA support to the Loongson CAN-FD driver.
+
+When an "rx" DMA channel is available, incoming frames are moved into
+a ring buffer by a cyclic DMA transfer and read directly from there,
+reducing MMIO accesses and improving RX throughput under high traffic.
+
+The DMA path is fully transparent to the networking stack; the driver
+falls back to FIFO polling when no DMA channel is present.
+
+Co-developed-by: Bingxiong Li <libingxiong@loongson.cn>
+Signed-off-by: Bingxiong Li <libingxiong@loongson.cn>
+Signed-off-by: Binbin Zhou <zhoubinbin@loongson.cn>
+
+Link: https://lore.kernel.org/loongarch/cover.1798439360.git.zhoubinbin@loongson.cn/
+Signed-off-by: Mingcong Bai <jeffbai@aosc.io>
+---
+ drivers/net/can/loongson_canfd.c | 614 +++++++++++++++++++++++++++++--
+ 1 file changed, 590 insertions(+), 24 deletions(-)
+
+diff --git a/drivers/net/can/loongson_canfd.c b/drivers/net/can/loongson_canfd.c
+index 5b6371800e084..4c72b67cc514b 100644
+--- a/drivers/net/can/loongson_canfd.c
++++ b/drivers/net/can/loongson_canfd.c
+@@ -14,6 +14,8 @@
+ #include <linux/clocksource.h>
+ #include <linux/delay.h>
+ #include <linux/device.h>
++#include <linux/dmaengine.h>
++#include <linux/dma-mapping.h>
+ #include <linux/interrupt.h>
+ #include <linux/module.h>
+ #include <linux/netdevice.h>
+@@ -365,6 +367,9 @@
+ #define LOONGSON_CANFD_HWTS_SLEW_SHIFT		3
+ #define LOONGSON_CANFD_HWTS_SLEW_BAND_NS	2000
+ 
++/* cpu_relax() iterations waiting for the DMA to finish a peeked frame */
++#define LOONGSON_CANFD_DMA_WAIT_RETRY_MAX	100
++
+ /**
+  * struct loongson_canfd_hwts - Hardware timestamp state
+  * @cc: Cycle counter abstracting the 16-bit timestamp counter
+@@ -412,6 +417,16 @@ struct loongson_canfd_rx_desc {
+  * @tx_len: Payload byte length of each pending TX buffer
+  * @tx_lock: Lock for synchronizing TX interrupt handling
+  * @hwts: Hardware timestamp state
++ * @rx_ch: DMA receive channel, NULL in poll mode
++ * @rx_cookie: DMA receive cookie
++ * @rx_dma_addr: DMA RX buffer bus address
++ * @rx_cpu_buf: DMA RX buffer CPU address
++ * @rx_rd_pos: Software read position, 64-bit monotonic, in 32-bit words
++ * @rx_wr_pos: DMA write position, 64-bit monotonic, wrap-extended
++ * @rx_wr_off: Last raw residue-derived ring offset, 0..RXDMA_NUM-1
++ * @read_rx_word: Callback for fetching one 32-bit word (DMA or poll mode)
++ * @rx_is_empty: Predicate: true if the hardware RX FIFO has no frame
++ * @process_rx: Callback that consumes one frame from the RX stream
+  */
+ struct loongson_canfd_priv {
+ 	struct can_priv		can;
+@@ -421,6 +436,20 @@ struct loongson_canfd_priv {
+ 	u8			tx_len[LOONGSON_CANFD_TXBUF_NUM];
+ 	spinlock_t		tx_lock;	/* protect the sending queue */
+ 	struct loongson_canfd_hwts	hwts;
++
++	/* RX ring 64-bit monotonic positions, in 32-bit words */
++	struct dma_chan		*rx_ch;
++	dma_cookie_t		rx_cookie;
++	dma_addr_t		rx_dma_addr;
++	__le32			*rx_cpu_buf;
++
++	u64			rx_rd_pos;
++	u64			rx_wr_pos;
++	u32			rx_wr_off;
++
++	u32 (*read_rx_word)(struct loongson_canfd_priv *priv);
++	bool (*rx_is_empty)(struct loongson_canfd_priv *priv);
++	int (*process_rx)(struct net_device *ndev);
+ };
+ 
+ /**
+@@ -522,6 +551,202 @@ static void loongson_canfd_irq_mask_ack(struct loongson_canfd_priv *priv, u32 bi
+ 	regmap_write(priv->regmap, LOONGSON_CANFD_INT_STAT, bits);
+ }
+ 
++/**
++ * loongson_canfd_dma_sync_wr() - Refresh the 64-bit DMA write position
++ * @priv: Driver private data
++ *
++ * The DMA engine exposes only a residue; converting it to a raw ring
++ * offset cannot distinguish full from empty because the residue wraps
++ * back to the buffer size right after the ring is filled. Detect the
++ * wrap here and produce a monotonic 64-bit write position.
++ *
++ * Idempotent while the DMA engine makes no progress.
++ */
++static void loongson_canfd_dma_sync_wr(struct loongson_canfd_priv *priv)
++{
++	struct dma_tx_state state;
++	u32 off;
++
++	if (dmaengine_tx_status(priv->rx_ch, priv->rx_cookie, &state) !=
++	    DMA_IN_PROGRESS)
++		return;
++
++	if (state.residue > LOONGSON_CANFD_RXBUF_SZ)
++		state.residue = LOONGSON_CANFD_RXBUF_SZ;
++
++	off = (LOONGSON_CANFD_RXBUF_SZ - state.residue) / DMA_SLAVE_BUSWIDTH_4_BYTES;
++	off %= LOONGSON_CANFD_RXBUF_WORDS;
++
++	if (off < priv->rx_wr_off)
++		/* The DMA engine wrapped around the end of the ring. */
++		priv->rx_wr_pos += LOONGSON_CANFD_RXBUF_WORDS - priv->rx_wr_off + off;
++	else
++		priv->rx_wr_pos += off - priv->rx_wr_off;
++
++	priv->rx_wr_off = off;
++}
++
++/**
++ * loongson_canfd_read_rx_word_dma() - Read one word from the DMA buffer
++ * @priv: Driver private data
++ *
++ * Consumes the next word from the cyclic ring and advances rx_rd_pos.
++ *
++ * Return: The next 32-bit data word.
++ */
++static u32 loongson_canfd_read_rx_word_dma(struct loongson_canfd_priv *priv)
++{
++	u32 idx = priv->rx_rd_pos % LOONGSON_CANFD_RXBUF_WORDS;
++
++	priv->rx_rd_pos++;
++	return le32_to_cpu(priv->rx_cpu_buf[idx]);
++}
++
++/**
++ * loongson_canfd_ring_peek() - Peek one word from the DMA ring
++ * @priv: Driver private data
++ * @pos: 64-bit monotonic word position
++ *
++ * Return: word at @pos without advancing rx_rd_pos.
++ */
++static u32 loongson_canfd_ring_peek(struct loongson_canfd_priv *priv, u64 pos)
++{
++	u32 idx = pos % LOONGSON_CANFD_RXBUF_WORDS;
++
++	return le32_to_cpu(priv->rx_cpu_buf[idx]);
++}
++
++static void loongson_canfd_rxdma_free(struct loongson_canfd_priv *priv)
++{
++	struct device *dma_dev = dmaengine_get_dma_device(priv->rx_ch);
++
++	dma_free_coherent(dma_dev, LOONGSON_CANFD_RXBUF_SZ, priv->rx_cpu_buf,
++			  priv->rx_dma_addr);
++	priv->rx_cpu_buf = NULL;
++}
++
++static void loongson_canfd_rxdma_remove(struct loongson_canfd_priv *priv)
++{
++	if (!priv->rx_ch)
++		return;
++
++	dmaengine_terminate_sync(priv->rx_ch);
++	loongson_canfd_rxdma_free(priv);
++	dma_release_channel(priv->rx_ch);
++	priv->rx_ch = NULL;
++}
++
++/**
++ * loongson_canfd_rxdma_init() - Initialize RX DMA resources
++ * @ndev: Network device
++ *
++ * Allocates the coherent buffer and programs the slave; the channel is
++ * started later in open() so it is synchronized with the controller.
++ *
++ * On failure the channel is released and @priv->rx_ch is set to NULL;
++ * the caller must not free it again.
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++static int loongson_canfd_rxdma_init(struct net_device *ndev)
++{
++	struct loongson_canfd_priv *priv = netdev_priv(ndev);
++	struct device *dma_dev = dmaengine_get_dma_device(priv->rx_ch);
++	struct dma_slave_config config;
++	int ret;
++
++	priv->rx_cpu_buf = dma_alloc_coherent(dma_dev, LOONGSON_CANFD_RXBUF_SZ,
++					      &priv->rx_dma_addr, GFP_KERNEL);
++	if (!priv->rx_cpu_buf) {
++		dma_release_channel(priv->rx_ch);
++		priv->rx_ch = NULL;
++		return -ENOMEM;
++	}
++
++	memset(&config, 0, sizeof(config));
++	config.src_addr = priv->mem_res->start + LOONGSON_CANFD_RX_DATA;
++	config.src_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
++
++	ret = dmaengine_slave_config(priv->rx_ch, &config);
++	if (ret < 0) {
++		netdev_err(ndev, "RX DMA channel config failed\n");
++		goto err_config;
++	}
++
++	/* Do not start DMA in probe; it is started in open() */
++	return 0;
++
++err_config:
++	loongson_canfd_rxdma_free(priv);
++	dma_release_channel(priv->rx_ch);
++	priv->rx_ch = NULL;
++	return ret;
++}
++
++/**
++ * loongson_canfd_rxdma_start() - Submit the cyclic DMA and run it continuously
++ * @ndev: Network device
++ *
++ * Prepares and submits a cyclic descriptor and lets the channel run
++ * from the first issue_pending() to rxdma_stop(). No pause/resume is
++ * used: the engine is expected to stall on its own when RX_DATA is
++ * empty. Zero-fill produced before chip_start() runs is skipped
++ * because the controller is not yet enabled.
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++static int loongson_canfd_rxdma_start(struct net_device *ndev)
++{
++	struct loongson_canfd_priv *priv = netdev_priv(ndev);
++	struct dma_async_tx_descriptor *desc;
++
++	if (!priv->rx_ch)
++		return 0;
++
++	priv->rx_rd_pos = 0;
++	priv->rx_wr_pos = 0;
++	priv->rx_wr_off = 0;
++
++	desc = dmaengine_prep_dma_cyclic(priv->rx_ch, priv->rx_dma_addr,
++					 LOONGSON_CANFD_RXBUF_SZ,
++					 LOONGSON_CANFD_RXBUF_SZ,
++					 DMA_DEV_TO_MEM, 0);
++	if (IS_ERR_OR_NULL(desc)) {
++		netdev_err(ndev, "RX DMA cyclic prep failed\n");
++		return desc ? PTR_ERR(desc) : -EBUSY;
++	}
++
++	priv->rx_cookie = dmaengine_submit(desc);
++	if (dma_submit_error(priv->rx_cookie)) {
++		netdev_err(ndev, "RX DMA submit failed\n");
++		dmaengine_terminate_sync(priv->rx_ch);
++		return -EIO;
++	}
++
++	dma_async_issue_pending(priv->rx_ch);
++
++	/* Skip zero-fill produced before the controller is enabled */
++	loongson_canfd_dma_sync_wr(priv);
++	priv->rx_rd_pos = priv->rx_wr_pos;
++
++	return 0;
++}
++
++/**
++ * loongson_canfd_rxdma_stop() - Stop the RX DMA cyclic transfer
++ * @priv: Driver private data
++ *
++ * Synchronously terminates the DMA. Positions are reset on the next
++ * rxdma_start().
++ */
++static void loongson_canfd_rxdma_stop(struct loongson_canfd_priv *priv)
++{
++	if (!priv->rx_ch)
++		return;
++
++	dmaengine_terminate_sync(priv->rx_ch);
++}
++
+ /**
+  * loongson_canfd_read_rx_word_fifo() - Read RX data in poll mode
+  * @priv: Driver private data
+@@ -960,6 +1185,8 @@ static void loongson_canfd_apply_ctrlmode(struct loongson_canfd_priv *priv)
+  * Interrupt sources used by the RX path:
+  *   RBNEI  Primary wake-up on FIFO empty -> non-empty edge; the only
+  *          source that fires on a quiet bus.
++ *   DMADI  Secondary wake-up once per cyclic period while the engine
++ *          is moving data; enabled only when a DMA channel exists.
+  *   DOI    Safety net when the hardware FIFO overflows.
+  *
+  * Return: 0 on success, negative error on failure.
+@@ -985,6 +1212,9 @@ static int loongson_canfd_chip_start(struct net_device *ndev)
+ 		  REG_INT_STAT_EWLI  | REG_INT_STAT_FCSI   |
+ 		  REG_INT_STAT_DOI;
+ 
++	if (priv->rx_ch)
++		int_ena |= REG_INT_STAT_DMADI;
++
+ 	if (priv->can.ctrlmode & CAN_CTRLMODE_BERR_REPORTING)
+ 		int_ena |= REG_INT_STAT_ALI | REG_INT_STAT_BEI;
+ 
+@@ -1038,14 +1268,25 @@ static int loongson_canfd_do_set_mode(struct net_device *ndev, enum can_mode mod
+ 
+ 	switch (mode) {
+ 	case CAN_MODE_START:
++		/* Quiesce interrupts and NAPI before resetting the hardware */
++		loongson_canfd_disable_interrupts(priv);
+ 		napi_synchronize(&priv->napi);
+ 
++		loongson_canfd_rxdma_stop(priv);
++
+ 		scoped_guard(spinlock_irqsave, &priv->tx_lock)
+ 			loongson_canfd_reset(ndev);
+ 
++		ret = loongson_canfd_rxdma_start(ndev);
++		if (ret) {
++			netdev_err(ndev, "RX DMA restart failed\n");
++			return ret;
++		}
++
+ 		ret = loongson_canfd_chip_start(ndev);
+ 		if (ret < 0) {
+ 			netdev_err(ndev, "Failed to start chip\n");
++			loongson_canfd_rxdma_stop(priv);
+ 			return ret;
+ 		}
+ 
+@@ -1350,12 +1591,11 @@ static void loongson_canfd_rx_note_bad(struct net_device *ndev)
+ {
+ 	struct loongson_canfd_priv *priv = netdev_priv(ndev);
+ 	u32 guard = LOONGSON_CANFD_RXBUF_WORDS;
+-	u32 data;
+ 
+ 	ndev->stats.rx_dropped++;
+ 
+-	while (guard-- && !loongson_canfd_rx_is_empty_fifo(priv))
+-		regmap_read(priv->regmap, LOONGSON_CANFD_RX_DATA, &data);
++	while (guard-- && !priv->rx_is_empty(priv))
++		priv->read_rx_word(priv);
+ }
+ 
+ /**
+@@ -1373,8 +1613,8 @@ static bool loongson_canfd_rx_hdr_valid(struct net_device *ndev,
+ {
+ 	struct loongson_canfd_priv *priv = netdev_priv(ndev);
+ 
+-	d->hdr0 = loongson_canfd_read_rx_word_fifo(priv);
+-	d->hdr1 = loongson_canfd_read_rx_word_fifo(priv);
++	d->hdr0 = priv->read_rx_word(priv);
++	d->hdr1 = priv->read_rx_word(priv);
+ 
+ 	d->rwcnt = FIELD_GET(REG_FRAME_META1_RWCNT, d->hdr1);
+ 	if (d->rwcnt < 2)
+@@ -1455,8 +1695,7 @@ static int loongson_canfd_rx_deliver(struct net_device *ndev,
+ 		cfd->len = d->dbcnt;
+ 
+ 	for (i = 0; i < d->dbcnt; i += LOONGSON_CANFD_DW_BYTE)
+-		put_unaligned_le32(loongson_canfd_read_rx_word_fifo(priv),
+-				   cfd->data + i);
++		put_unaligned_le32(priv->read_rx_word(priv), cfd->data + i);
+ 
+ 	if (!d->is_rtr)
+ 		stats->rx_bytes += cfd->len;
+@@ -1470,10 +1709,203 @@ static int loongson_canfd_rx_deliver(struct net_device *ndev,
+ 	}
+ 
+ 	netif_receive_skb(skb);
++	return 0;
++}
++
++/**
++ * loongson_canfd_rx_is_empty_dma() - DMA mode: nothing left to process
++ * @priv: Driver private data
++ *
++ * Reports whether both the DMA ring buffer and the hardware RX FIFO are
++ * completely empty. Any pending words—including partial headers, zero-fill,
++ * or corrupted data—are left for process_rx() to handle and account properly.
++ *
++ * Return: true if no frame or unread data is pending.
++ */
++static bool loongson_canfd_rx_is_empty_dma(struct loongson_canfd_priv *priv)
++{
++	u32 rx_stat;
++
++	loongson_canfd_dma_sync_wr(priv);
++
++	/*
++	 * Any unread words (or pointer inversion) must be processed or
++	 * resynchronized by process_rx() rather than discarded here.
++	 */
++	if (priv->rx_wr_pos != priv->rx_rd_pos)
++		return false;
++
++	regmap_read(priv->regmap, LOONGSON_CANFD_RX_STAT, &rx_stat);
++
++	/* A complete frame is waiting in the FIFO */
++	if (FIELD_GET(REG_RX_STAT_RXFRC, rx_stat))
++		return false;
++
++	/* RXE may transiently assert while the FIFO is being refilled */
++	return !!(rx_stat & REG_RX_STAT_RXE);
++}
++
++/**
++ * loongson_canfd_rx_one_frame_dma_overrun() - Recover from a DMA ring overrun
++ * @ndev: Network device
++ *
++ * The engine overwrote unread data. Resync on the oldest still-valid
++ * word instead of discarding the whole ring.
++ *
++ * Return: 0, meaning "resynced, nothing consumed".
++ */
++static int loongson_canfd_rx_one_frame_dma_overrun(struct net_device *ndev)
++{
++	struct loongson_canfd_priv *priv = netdev_priv(ndev);
++	struct net_device_stats *stats = &ndev->stats;
++
++	if (net_ratelimit())
++		netdev_warn(ndev, "RX DMA overrun, resyncing\n");
++
++	stats->rx_errors++;
++	stats->rx_over_errors++;
++	stats->rx_dropped++;
++
++	loongson_canfd_dma_sync_wr(priv);
++
++	/* Words older than rx_wr_pos - RXDMA_NUM are already overwritten */
++	if (priv->rx_wr_pos > LOONGSON_CANFD_RXBUF_WORDS - 2)
++		priv->rx_rd_pos = priv->rx_wr_pos - LOONGSON_CANFD_RXBUF_WORDS + 2;
++	else
++		priv->rx_rd_pos = 0;
+ 
+ 	return 0;
+ }
+ 
++/**
++ * loongson_canfd_rx_one_frame_dma_bad_hdr() - Recover from an invalid header
++ * @ndev: Network device
++ * @d: Descriptor containing the bad hdr0/hdr1/rwcnt
++ * @saved_pos: rx_rd_pos before the two header words were read
++ *
++ * Zero headers indicate DMA zero-fill and are dropped silently by
++ * realigning the reader on the write pointer. Non-zero implausible
++ * headers mean the reader landed mid-frame; walk forward one word at
++ * a time looking for the next plausible header, bounded to 32 words.
++ *
++ * Return:
++ *   1        - one word discarded, keep polling
++ *   -ENODATA - pointers realigned on the write pointer, NAPI may stop
++ */
++static int loongson_canfd_rx_one_frame_dma_bad_hdr(struct net_device *ndev,
++						   const struct loongson_canfd_rx_desc *d,
++						   u64 saved_pos)
++{
++	struct loongson_canfd_priv *priv = netdev_priv(ndev);
++	struct net_device_stats *stats = &ndev->stats;
++	u32 tries;
++	u64 pos;
++
++	/* Zero header: DMA zero-fill. Realign on the write pointer. */
++	if (d->hdr0 == 0 && d->hdr1 == 0) {
++		loongson_canfd_dma_sync_wr(priv);
++		priv->rx_rd_pos = priv->rx_wr_pos;
++		return -ENODATA;
++	}
++
++	/* Non-zero implausible header: scan forward for a plausible one */
++	stats->rx_dropped++;
++
++	for (tries = 0, pos = saved_pos + 1;
++	     tries < 32 && pos + 1 < priv->rx_wr_pos;
++	     tries++, pos++) {
++		u32 h0 = loongson_canfd_ring_peek(priv, pos);
++		u32 h1 = loongson_canfd_ring_peek(priv, pos + 1);
++
++		/* Zero-fill tail */
++		if (h0 == 0 && h1 == 0) {
++			loongson_canfd_dma_sync_wr(priv);
++			priv->rx_rd_pos = priv->rx_wr_pos;
++			return -ENODATA;
++		}
++
++		if (loongson_canfd_hdr_plausible(h0, h1)) {
++			priv->rx_rd_pos = pos;
++			return 1;
++		}
++	}
++
++	/* No plausible header nearby: resync on the write pointer */
++	loongson_canfd_dma_sync_wr(priv);
++	priv->rx_rd_pos = priv->rx_wr_pos;
++	return -ENODATA;
++}
++
++/**
++ * loongson_canfd_rx_one_frame_dma() - Process one RX step in DMA mode
++ * @ndev: Network device
++ *
++ * Return:
++ *   1        - one frame consumed (or dropped on malformed header/OOM)
++ *   0        - ring pointers were resynced, nothing consumed
++ *   -EAGAIN  - header read but payload not yet resident in the ring
++ *   -ENODATA - invalid/zero header encountered and read pointer realigned
++ *              to the DMA write pointer
++ */
++static int loongson_canfd_rx_one_frame_dma(struct net_device *ndev)
++{
++	struct loongson_canfd_priv *priv = netdev_priv(ndev);
++	struct net_device_stats *stats = &ndev->stats;
++	u64 avail, saved_rd_pos = priv->rx_rd_pos;
++	struct loongson_canfd_rx_desc d;
++	int ret;
++
++	/* Guard against unsigned underflow: rd past wr means desync */
++	if (priv->rx_wr_pos < priv->rx_rd_pos) {
++		if (net_ratelimit())
++			netdev_warn(ndev, "RX pointer inversion: rd=%llu wr=%llu, resync\n",
++				    priv->rx_rd_pos, priv->rx_wr_pos);
++
++		stats->rx_dropped++;
++
++		priv->rx_rd_pos = priv->rx_wr_pos;
++		return 0;
++	}
++
++	avail = priv->rx_wr_pos - priv->rx_rd_pos;
++
++	if (avail > LOONGSON_CANFD_RXBUF_WORDS)
++		return loongson_canfd_rx_one_frame_dma_overrun(ndev);
++
++	if (avail < 2)
++		return -EAGAIN;
++
++	if (!loongson_canfd_rx_hdr_valid(ndev, &d))
++		return loongson_canfd_rx_one_frame_dma_bad_hdr(ndev, &d, saved_rd_pos);
++
++	/*
++	 * Re-sample the DMA position: it may have advanced while the
++	 * header words were being read. If the payload is not fully
++	 * resident yet, roll the read position back and let NAPI retry.
++	 */
++	loongson_canfd_dma_sync_wr(priv);
++
++	if (priv->rx_wr_pos < priv->rx_rd_pos) {
++		priv->rx_rd_pos = priv->rx_wr_pos;
++		return 0;
++	}
++
++	if (priv->rx_wr_pos - priv->rx_rd_pos < d.rwcnt - 2) {
++		priv->rx_rd_pos = saved_rd_pos;
++		return -EAGAIN;
++	}
++
++	ret = loongson_canfd_rx_deliver(ndev, &d);
++	if (ret != -ENOMEM)
++		return 1;
++
++	/* Header was valid; skip the full frame (header + payload) on OOM */
++	stats->rx_dropped++;
++	priv->rx_rd_pos = saved_rd_pos + d.rwcnt;
++
++	return 1;
++}
++
+ /**
+  * loongson_canfd_rx_one_frame_fifo() - Process one RX step in FIFO mode
+  * @ndev: Network device
+@@ -1497,11 +1929,10 @@ static int loongson_canfd_rx_one_frame_fifo(struct net_device *ndev)
+ 	if (ret == -ENOMEM) {
+ 		struct loongson_canfd_priv *priv = netdev_priv(ndev);
+ 		u32 words = d.dbcnt / LOONGSON_CANFD_DW_BYTE;
+-		u32 data;
+ 
+ 		ndev->stats.rx_dropped++;
+-		while (words-- && !loongson_canfd_rx_is_empty_fifo(priv))
+-			regmap_read(priv->regmap, LOONGSON_CANFD_RX_DATA, &data);
++		while (words-- && !priv->rx_is_empty(priv))
++			priv->read_rx_word(priv);
+ 	}
+ 
+ 	return 1;
+@@ -1724,14 +2155,17 @@ static void loongson_canfd_update_state_after_rxtx(struct net_device *ndev)
+  * @can_complete: True if the poll loop stopped before exhausting quota
+  * @work_done: Number of frames processed during this poll
+  *
+- * The RX interrupt is re-armed only after the loop actually quiesced;
+- * a quota-limited exit keeps NAPI scheduled to poll again.
++ * Re-arms RBNEI only when both the hardware RX FIFO and the DMA ring
++ * (if active) are drained. If polling stopped early due to a transient
++ * DMA transfer delay (-EAGAIN), NAPI is completed and immediately
++ * rescheduled while keeping RBNEI masked.
+  */
+ static void loongson_canfd_rx_napi_done(struct napi_struct *napi,
+ 					bool can_complete, int work_done)
+ {
+ 	struct net_device *ndev = napi->dev;
+ 	struct loongson_canfd_priv *priv = netdev_priv(ndev);
++	bool is_empty;
+ 
+ 	if (!can_complete)
+ 		return;
+@@ -1745,19 +2179,36 @@ static void loongson_canfd_rx_napi_done(struct napi_struct *napi,
+ 	if (work_done > 0)
+ 		loongson_canfd_update_state_after_rxtx(ndev);
+ 
++	/*
++	 * Sample stream emptiness before calling napi_complete_done() so
++	 * DMA write pointer synchronization occurs while NAPI ownership is
++	 * still held, avoiding races with DMADI interrupts on other CPUs.
++	 * In FIFO mode, this always evaluates to true.
++	 */
++	is_empty = priv->rx_is_empty(priv);
++
+ 	if (!napi_complete_done(napi, work_done))
+ 		return;
+ 
++	/*
++	 * Pending data remains (e.g. DMA payload was still in flight on
++	 * -EAGAIN timeout): reschedule NAPI immediately with RBNEI masked.
++	 */
++	if (!is_empty) {
++		napi_schedule(napi);
++		return;
++	}
++
+ 	/* Quiescent: unmask RBNEI for the next empty -> non-empty edge */
+ 	regmap_write(priv->regmap, LOONGSON_CANFD_INT_MASK,
+ 		     FIELD_PREP(REG_INT_MASK_CLR, REG_INT_STAT_RBNEI));
+ 
+ 	/*
+ 	 * Re-check after unmasking RBNEI to close the race window where a
+-	 * new frame arrived in the hardware FIFO between our emptiness check
+-	 * and unmasking the interrupt.
++	 * frame arrived in the FIFO or landed in the DMA ring before the
++	 * interrupt was unmasked.
+ 	 */
+-	if (!loongson_canfd_rx_is_empty_fifo(priv))
++	if (!priv->rx_is_empty(priv))
+ 		napi_schedule(napi);
+ }
+ 
+@@ -1766,8 +2217,8 @@ static void loongson_canfd_rx_napi_done(struct napi_struct *napi,
+  * @napi: NAPI structure
+  * @quota: Maximum number of frames to process
+  *
+- * Drains frames directly from the hardware RX FIFO until either the FIFO
+- * becomes empty or @quota is reached.
++ * Works identically in both DMA mode and FIFO poll mode via the
++ * priv->rx_is_empty() and priv->process_rx() callbacks.
+  *
+  * Return: Number of frames processed.
+  */
+@@ -1775,17 +2226,41 @@ static int loongson_canfd_rx_napi(struct napi_struct *napi, int quota)
+ {
+ 	struct net_device *ndev = napi->dev;
+ 	struct loongson_canfd_priv *priv = netdev_priv(ndev);
++	int dma_wait_retry = 0, work_done = 0;
+ 	bool can_complete = false;
+-	int work_done = 0, ret;
++	int ret;
+ 
+ 	while (work_done < quota) {
+-		/* Hardware RX FIFO is empty */
+-		if (loongson_canfd_rx_is_empty_fifo(priv)) {
++		/* Both hardware FIFO and DMA ring are empty */
++		if (priv->rx_is_empty(priv)) {
+ 			can_complete = true;
+ 			break;
+ 		}
+ 
+-		ret = loongson_canfd_rx_one_frame_fifo(ndev);
++		ret = priv->process_rx(ndev);
++
++		/* DMA mode only: header arrived, waiting for payload transfer */
++		if (ret == -EAGAIN) {
++			if (dma_wait_retry++ < LOONGSON_CANFD_DMA_WAIT_RETRY_MAX) {
++				cpu_relax();
++				continue;
++			}
++
++			/* Ensure work_done < quota so napi_complete_done() runs */
++			if (work_done >= quota)
++				work_done = quota - 1;
++			can_complete = true;
++			break;
++		}
++
++		/* DMA mode only: ring pointers realigned after zero-fill/bad header */
++		if (ret == -ENODATA) {
++			can_complete = true;
++			break;
++		}
++
++		dma_wait_retry = 0;
++
+ 		if (ret == 1)
+ 			work_done++;
+ 	}
+@@ -2028,6 +2503,10 @@ static void loongson_canfd_tx_interrupt(struct net_device *ndev)
+  * @irq: IRQ number
+  * @dev_id: Device identifier (net_device)
+  *
++ * RBNEI is mask-clear-schedule; it is unmasked later by rx_napi_done() once
++ * the FIFO is empty. DMADI is edge-triggered (W1C) and simply schedules NAPI;
++ * the channel is never paused, so nothing to resume.
++ *
+  * Return: IRQ_HANDLED if interrupt was handled, IRQ_NONE otherwise.
+  */
+ static irqreturn_t loongson_canfd_interrupt(int irq, void *dev_id)
+@@ -2068,6 +2547,12 @@ static irqreturn_t loongson_canfd_interrupt(int irq, void *dev_id)
+ 			napi_schedule(&priv->napi);
+ 		}
+ 
++		if (isr & REG_INT_STAT_DMADI) {
++			/* W1C: fresh data in the ring, schedule NAPI */
++			regmap_write(priv->regmap, LOONGSON_CANFD_INT_STAT, REG_INT_STAT_DMADI);
++			napi_schedule(&priv->napi);
++		}
++
+ 		if (isr & REG_INT_STAT_TXBHCI) {
+ 			loongson_canfd_irq_mask_ack(priv, REG_INT_STAT_TXBHCI);
+ 
+@@ -2159,6 +2644,9 @@ static netdev_tx_t loongson_canfd_start_xmit(struct sk_buff *skb, struct net_dev
+  * loongson_canfd_open() - Open the network device
+  * @ndev: Network device
+  *
++ * Start DMA first, then enable the controller: as soon as chip_start()
++ * pushes data into RX_DATA, the DMA must already be ready.
++ *
+  * Return: 0 on success, negative error on failure.
+  */
+ static int loongson_canfd_open(struct net_device *ndev)
+@@ -2182,10 +2670,14 @@ static int loongson_canfd_open(struct net_device *ndev)
+ 		goto exit_napi_disable;
+ 	}
+ 
++	ret = loongson_canfd_rxdma_start(ndev);
++	if (ret)
++		goto exit_free_irq;
++
+ 	ret = loongson_canfd_chip_start(ndev);
+ 	if (ret < 0) {
+ 		netdev_err(ndev, "Chip start failed\n");
+-		goto exit_free_irq;
++		goto exit_stop_dma;
+ 	}
+ 
+ 	netdev_info(ndev, "Loongson CANFD device registered\n");
+@@ -2193,6 +2685,8 @@ static int loongson_canfd_open(struct net_device *ndev)
+ 
+ 	return 0;
+ 
++exit_stop_dma:
++	loongson_canfd_rxdma_stop(priv);
+ exit_free_irq:
+ 	free_irq(ndev->irq, ndev);
+ exit_napi_disable:
+@@ -2223,6 +2717,7 @@ static int loongson_canfd_close(struct net_device *ndev)
+ 	cancel_delayed_work_sync(&priv->can.restart_work);
+ 	napi_disable(&priv->napi);
+ 
++	loongson_canfd_rxdma_stop(priv);
+ 	close_candev(ndev);
+ 
+ 	return 0;
+@@ -2347,6 +2842,66 @@ static void loongson_canfd_setup_can_priv(struct net_device *ndev, u32 clk_rate)
+ 				       CAN_CTRLMODE_CC_LEN8_DLC;
+ }
+ 
++/**
++ * loongson_canfd_rxdma_setup() - Decide RX mode and arm DMA if available
++ * @ndev: Network device
++ *
++ * On return @priv->rx_ch is either a valid channel (DMA mode) or
++ * NULL (poll mode or failure); it is never an ERR_PTR.
++ *
++ * Return: 0 on success (DMA or poll mode), -EPROBE_DEFER if the DMA
++ *         controller is not ready yet, negative error code otherwise.
++ */
++static int loongson_canfd_rxdma_setup(struct net_device *ndev)
++{
++	struct loongson_canfd_priv *priv = netdev_priv(ndev);
++	struct device *dev = ndev->dev.parent;
++	int ret;
++
++	priv->rx_ch = dma_request_chan(dev, "rx");
++	if (IS_ERR(priv->rx_ch)) {
++		ret = PTR_ERR(priv->rx_ch);
++		priv->rx_ch = NULL;
++
++		if (ret == -EPROBE_DEFER)
++			return -EPROBE_DEFER;
++
++		/*
++		 * -ENODEV: firmware describes no "rx" channel. Normal on
++		 * poll-mode platforms, so log at info level, not warn.
++		 */
++		if (ret == -ENODEV) {
++			dev_info(dev,
++				 "No RX DMA channel, using FIFO poll mode");
++			return 0;
++		}
++
++		/* Anything else is a real DMA setup problem */
++		return dev_err_probe(dev, ret,
++				     "Failed to request RX DMA channel");
++	}
++
++	ret = loongson_canfd_rxdma_init(ndev);
++	if (ret) {
++		/*
++		 * rxdma_init() has already released the channel and set
++		 * rx_ch to NULL on both paths.
++		 */
++		if (ret != -ENOMEM)
++			return ret;
++
++		dev_warn(dev,
++			 "RX DMA buffer alloc failed, using FIFO poll mode");
++		return 0;
++	}
++
++	priv->read_rx_word = loongson_canfd_read_rx_word_dma;
++	priv->rx_is_empty = loongson_canfd_rx_is_empty_dma;
++	priv->process_rx = loongson_canfd_rx_one_frame_dma;
++
++	return 0;
++}
++
+ static int loongson_canfd_probe(struct platform_device *pdev)
+ {
+ 	struct loongson_canfd_priv *priv;
+@@ -2393,18 +2948,28 @@ static int loongson_canfd_probe(struct platform_device *pdev)
+ 	ndev->ethtool_ops = &loongson_canfd_ethtool_ops;
+ 	SET_NETDEV_DEV(ndev, dev);
+ 
++	priv->read_rx_word = loongson_canfd_read_rx_word_fifo;
++	priv->rx_is_empty = loongson_canfd_rx_is_empty_fifo;
++	priv->process_rx = loongson_canfd_rx_one_frame_fifo;
++
++	ret = loongson_canfd_rxdma_setup(ndev);
++	if (ret)
++		goto err_candev_free;
++
+ 	netif_napi_add(ndev, &priv->napi, loongson_canfd_rx_napi);
+ 
+ 	ret = register_candev(ndev);
+ 	if (ret) {
+ 		dev_err(dev, "register_candev failed with %d", ret);
+-		goto err_candev_free;
++		goto err_napi_del;
+ 	}
+ 
+ 	return 0;
+ 
+-err_candev_free:
++err_napi_del:
+ 	netif_napi_del(&priv->napi);
++	loongson_canfd_rxdma_remove(priv);
++err_candev_free:
+ 	free_candev(ndev);
+ 	return ret;
+ }
+@@ -2420,6 +2985,7 @@ static void loongson_canfd_remove(struct platform_device *pdev)
+ 
+ 	unregister_candev(ndev);
+ 	netif_napi_del(&priv->napi);
++	loongson_canfd_rxdma_remove(priv);
+ 	free_candev(ndev);
+ }
+ 
+-- 
+2.56.1
+

@@ -1,0 +1,383 @@
+From a94e8d11570317dd7482009de3846e7bf9302241 Mon Sep 17 00:00:00 2001
+From: Binbin Zhou <zhoubinbin@loongson.cn>
+Date: Mon, 28 Dec 2026 15:32:33 +0800
+Subject: [PATCH 213/626] FROMLIST: can: loongson_canfd: Add hardware
+ timestamping support
+
+Add hardware RX and TX timestamping support using the controller's
+16-bit free-running counter.
+
+The driver configures the timestamp prescaler for a 2 us tick period
+(~131 ms wrap window) and extends the 16-bit counter to 64-bit
+CLOCK_REALTIME nanoseconds via the kernel's cyclecounter/timecounter
+infrastructure. A periodic anchoring mechanism slews minor clock drift
+and re-locks the epoch if large jumps occur.
+
+For RX frames, the 16-bit timestamp latched in the frame metadata is
+folded into the most recent past window. Since the hardware does not
+latch per-frame TX timestamps, TX timestamps are sampled directly from
+the counter upon TX completion interrupt.
+
+Signed-off-by: Binbin Zhou <zhoubinbin@loongson.cn>
+
+Link: https://lore.kernel.org/loongarch/cover.1798439360.git.zhoubinbin@loongson.cn/
+Signed-off-by: Mingcong Bai <jeffbai@aosc.io>
+---
+ drivers/net/can/loongson_canfd.c | 254 ++++++++++++++++++++++++++++++-
+ 1 file changed, 253 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/net/can/loongson_canfd.c b/drivers/net/can/loongson_canfd.c
+index 7a19a66744acd..5b6371800e084 100644
+--- a/drivers/net/can/loongson_canfd.c
++++ b/drivers/net/can/loongson_canfd.c
+@@ -11,6 +11,7 @@
+ #include <linux/can/dev.h>
+ #include <linux/can/error.h>
+ #include <linux/cleanup.h>
++#include <linux/clocksource.h>
+ #include <linux/delay.h>
+ #include <linux/device.h>
+ #include <linux/interrupt.h>
+@@ -20,6 +21,8 @@
+ #include <linux/property.h>
+ #include <linux/regmap.h>
+ #include <linux/skbuff.h>
++#include <linux/timecounter.h>
++#include <linux/timekeeping.h>
+ #include <linux/unaligned.h>
+ 
+ #define LOONGSON_CANFD_DEVICE_ID	0x0	/* CANFD controller ID Register */
+@@ -350,6 +353,38 @@
+ /* Upper bound on the number of ISR drain iterations */
+ #define LOONGSON_CANFD_IRQ_LOOP_MAX		10000
+ 
++/*
++ * 16-bit counter couples resolution and window length:
++ *     window = 2^16 * tick
++ *
++ * A 2 us tick yields ~131 ms, well above the worst case a frame can
++ * stay in the 32 KB RX ring before NAPI dequeues it.
++ */
++#define LOONGSON_CANFD_HWTS_TICK_NS		2000
++#define LOONGSON_CANFD_HWTS_COUNTER_BITS	16
++#define LOONGSON_CANFD_HWTS_SLEW_SHIFT		3
++#define LOONGSON_CANFD_HWTS_SLEW_BAND_NS	2000
++
++/**
++ * struct loongson_canfd_hwts - Hardware timestamp state
++ * @cc: Cycle counter abstracting the 16-bit timestamp counter
++ * @tc: Nanosecond time counter built on @cc, anchored to CLOCK_REALTIME
++ * @lock: Serializes access to @tc (NAPI, TX interrupt, chip start)
++ * @window_ns: Length of the unambiguous window, 2^16 tick periods
++ * @tick_ns: Achieved tick period in nanoseconds
++ * @psc: Prescaler value currently programmed into REG_TS_PSC
++ * @ready: Timestamping is configured and usable
++ */
++struct loongson_canfd_hwts {
++	struct cyclecounter	cc;
++	struct timecounter	tc;
++	spinlock_t		lock;	/* protect the tc context */
++	u64			window_ns;
++	u32			tick_ns;
++	u32			psc;
++	bool			ready;
++};
++
+ /**
+  * struct loongson_canfd_rx_desc - Parsed on-wire frame descriptor
+  * @hdr0: First header word: ID / RTR / XDT / ESI
+@@ -376,6 +411,7 @@ struct loongson_canfd_rx_desc {
+  * @mem_res: Pointer to the CAN device resource (MMIO region)
+  * @tx_len: Payload byte length of each pending TX buffer
+  * @tx_lock: Lock for synchronizing TX interrupt handling
++ * @hwts: Hardware timestamp state
+  */
+ struct loongson_canfd_priv {
+ 	struct can_priv		can;
+@@ -384,6 +420,7 @@ struct loongson_canfd_priv {
+ 	struct resource		*mem_res;
+ 	u8			tx_len[LOONGSON_CANFD_TXBUF_NUM];
+ 	spinlock_t		tx_lock;	/* protect the sending queue */
++	struct loongson_canfd_hwts	hwts;
+ };
+ 
+ /**
+@@ -522,6 +559,192 @@ static bool loongson_canfd_rx_is_empty_fifo(struct loongson_canfd_priv *priv)
+ 	return !!(rx_stat & REG_RX_STAT_RXE);
+ }
+ 
++/**
++ * loongson_canfd_hwts_read_cycles() - Read the free-running timestamp counter
++ * @cc: Cycle counter whose read callback is being invoked
++ *
++ * Reads LOONGSON_CANFD_TS and extracts the 16-bit counter field (bits 15:0).
++ * The register is marked volatile in loongson_canfd_volatile_reg(), so
++ * regmap_read() bypasses the cache and returns a live value.
++ *
++ * Return: Current value of the 16-bit timestamp counter.
++ */
++static u64 loongson_canfd_hwts_read_cycles(struct cyclecounter *cc)
++{
++	struct loongson_canfd_hwts *hwts =
++		container_of(cc, struct loongson_canfd_hwts, cc);
++	struct loongson_canfd_priv *priv =
++		container_of(hwts, struct loongson_canfd_priv, hwts);
++	u32 val;
++
++	/* REG_TS is volatile, so this returns a live counter value */
++	regmap_read(priv->regmap, LOONGSON_CANFD_TS, &val);
++
++	return FIELD_GET(REG_TS_TIMESTAMP, val);
++}
++
++/**
++ * loongson_canfd_hwts_anchor() - Refresh the nanosecond epoch
++ * @priv: Driver private data
++ *
++ * Calls timecounter_read() so a single wrap can be followed, then
++ * nudges the epoch toward CLOCK_REALTIME. A deviation of half a window
++ * or more means the epoch is worthless and is re-initialized instead.
++ *
++ * Caller must hold @hwts.lock.
++ */
++static void loongson_canfd_hwts_anchor(struct loongson_canfd_priv *priv)
++{
++	struct loongson_canfd_hwts *hwts = &priv->hwts;
++	u64 real_ns;
++	s64 dev;
++
++	timecounter_read(&hwts->tc);
++
++	if (!hwts->window_ns)
++		return;
++
++	real_ns = ktime_get_real_ns();
++	dev = (s64)real_ns - (s64)hwts->tc.nsec;
++
++	/* Whole windows lost: re-lock only forward so stamps stay monotonic */
++	if (dev >= (s64)hwts->window_ns / 2 ||
++	    dev <= -(s64)hwts->window_ns / 2) {
++		if (real_ns > hwts->tc.nsec)
++			timecounter_init(&hwts->tc, &hwts->cc, real_ns);
++		return;
++	}
++
++	if (dev > -LOONGSON_CANFD_HWTS_SLEW_BAND_NS &&
++	    dev < LOONGSON_CANFD_HWTS_SLEW_BAND_NS)
++		return;
++
++	/* Only slew forward or slow down gently without stepping backward */
++	if (dev > 0)
++		timecounter_adjtime(&hwts->tc, dev >> LOONGSON_CANFD_HWTS_SLEW_SHIFT);
++}
++
++/**
++ * loongson_canfd_hwts_ts() - Convert a raw 16-bit stamp to a ktime_t
++ * @priv: Driver private data
++ * @raw: Raw 16-bit timestamp taken from the frame
++ *
++ * Frames are always stamped before the driver reads them, so the
++ * result is folded into the most recent past window, making the
++ * reconstruction exact for any frame age below one full window.
++ *
++ * Return: ktime_t of @raw, in CLOCK_REALTIME nanoseconds.
++ */
++static ktime_t loongson_canfd_hwts_ts(struct loongson_canfd_priv *priv, u32 raw)
++{
++	struct loongson_canfd_hwts *hwts = &priv->hwts;
++	s64 age, ts;
++
++	guard(spinlock_irqsave)(&hwts->lock);
++
++	loongson_canfd_hwts_anchor(priv);
++
++	ts = (s64)timecounter_cyc2time(&hwts->tc, raw);
++
++	age = (s64)hwts->tc.nsec - ts;
++	if (age < 0)
++		age += (s64)hwts->window_ns;
++
++	return ns_to_ktime((s64)hwts->tc.nsec - age);
++}
++
++/**
++ * loongson_canfd_hwts_now() - Timestamp of the current moment
++ * @priv: Driver private data
++ *
++ * Samples the counter before converting, so the result is never later
++ * than the moment of the call.
++ *
++ * Return: ktime_t of now, in CLOCK_REALTIME nanoseconds.
++ */
++static ktime_t loongson_canfd_hwts_now(struct loongson_canfd_priv *priv)
++{
++	struct loongson_canfd_hwts *hwts = &priv->hwts;
++
++	/* Sample first: the counter is the earlier of the two instants */
++	return loongson_canfd_hwts_ts(priv, (u32)hwts->cc.read(&hwts->cc));
++}
++
++/**
++ * loongson_canfd_hwts_setup() - Program the prescaler and start the epoch
++ * @ndev: Network device
++ *
++ * The 16-bit free-running counter is extended to 64-bit nanoseconds
++ * via a cyclecounter/timecounter pair anchored to CLOCK_REALTIME. On
++ * failure @hwts.ready is left false; the controller can still run,
++ * just without timestamping.
++ *
++ * Return: 0 on success, negative error code on failure.
++ */
++static int loongson_canfd_hwts_setup(struct net_device *ndev)
++{
++	struct loongson_canfd_priv *priv = netdev_priv(ndev);
++	struct loongson_canfd_hwts *hwts = &priv->hwts;
++	u32 tick_hz, clk = priv->can.clock.freq;
++	u32 mult, shift, psc, tick_ns;
++	u64 frac = 0, div, window_ns;
++	struct cyclecounter cc_tmp = {
++		.read = loongson_canfd_hwts_read_cycles,
++		.mask = CYCLECOUNTER_MASK(LOONGSON_CANFD_HWTS_COUNTER_BITS),
++	};
++	int ret;
++
++	/* Disable timestamping until the new setup succeeds */
++	WRITE_ONCE(hwts->ready, false);
++
++	if (!clk) {
++		netdev_warn(ndev, "Zero clock, HW timestamp unavailable\n");
++		return -EINVAL;
++	}
++
++	/* tick = (psc + 1) / clk, aim for LOONGSON_CANFD_HWTS_TICK_NS */
++	div = DIV_ROUND_CLOSEST_ULL((u64)LOONGSON_CANFD_HWTS_TICK_NS * clk,
++				    NSEC_PER_SEC);
++	div = clamp_t(u64, div, 1, FIELD_MAX(REG_TS_PSC) + 1ULL);
++
++	psc = div - 1;
++	tick_ns = DIV_ROUND_CLOSEST_ULL(div * NSEC_PER_SEC, clk);
++	tick_hz = clk / (u32)div;
++	if (!tick_hz) {
++		netdev_warn(ndev, "Clock too slow for HW timestamp (%u Hz)\n", clk);
++		return -EINVAL;
++	}
++
++	clocks_calc_mult_shift(&mult, &shift, tick_hz, NSEC_PER_SEC, 60);
++	cc_tmp.mult = mult;
++	cc_tmp.shift = shift;
++	window_ns = cyclecounter_cyc2ns(&cc_tmp, cc_tmp.mask + 1, 0, &frac);
++
++	/* Update only the prescaler bits, leave the counter alone */
++	ret = regmap_update_bits(priv->regmap, LOONGSON_CANFD_TS, REG_TS_PSC,
++				 FIELD_PREP(REG_TS_PSC, psc));
++	if (ret) {
++		netdev_err(ndev, "Failed to program TS prescaler: %d\n", ret);
++		return ret;
++	}
++
++	/* Protect cc/window_ns updates alongside timecounter_init() */
++	scoped_guard(spinlock_irqsave, &hwts->lock) {
++		hwts->psc = psc;
++		hwts->tick_ns = tick_ns;
++		hwts->cc = cc_tmp;
++		hwts->window_ns = window_ns;
++		timecounter_init(&hwts->tc, &hwts->cc, ktime_get_real_ns());
++	}
++
++	WRITE_ONCE(hwts->ready, true);
++
++	netdev_dbg(ndev, "HW timestamp: psc=%u, tick=%u ns, window=%llu ns\n",
++		   hwts->psc, hwts->tick_ns, hwts->window_ns);
++
++	return 0;
++}
++
+ /**
+  * loongson_canfd_reset() - Issue soft reset to controller
+  * @ndev: Network device
+@@ -767,6 +990,8 @@ static int loongson_canfd_chip_start(struct net_device *ndev)
+ 
+ 	int_msk = REG_INT_MASK_SET & ~int_ena;
+ 
++	loongson_canfd_hwts_setup(ndev);
++
+ 	priv->can.state = CAN_STATE_ERROR_ACTIVE;
+ 
+ 	regmap_update_bits(priv->regmap, LOONGSON_CANFD_CONF, REG_CONF_ENA,
+@@ -794,6 +1019,9 @@ static void loongson_canfd_chip_stop(struct net_device *ndev)
+ 	regmap_update_bits(priv->regmap, LOONGSON_CANFD_CONF, REG_CONF_ENA, 0);
+ 
+ 	priv->can.state = CAN_STATE_STOPPED;
++
++	/* The timestamp counter only runs while the controller is enabled */
++	WRITE_ONCE(priv->hwts.ready, false);
+ }
+ 
+ /**
+@@ -1234,6 +1462,13 @@ static int loongson_canfd_rx_deliver(struct net_device *ndev,
+ 		stats->rx_bytes += cfd->len;
+ 	stats->rx_packets++;
+ 
++	/* Raw 0 is a legal counter sample on the wrap boundary */
++	if (READ_ONCE(priv->hwts.ready)) {
++		u32 raw = FIELD_GET(REG_FRAME_META1_TIMESTAMP, d->hdr1);
++
++		skb_hwtstamps(skb)->hwtstamp = loongson_canfd_hwts_ts(priv, raw);
++	}
++
+ 	netif_receive_skb(skb);
+ 
+ 	return 0;
+@@ -1696,6 +1931,7 @@ static void loongson_canfd_tx_interrupt(struct net_device *ndev)
+ 	bool processed = false, tx_ok = false;
+ 	u32 tx_frame_cnt, tx_stat, dummy_len;
+ 	enum loongson_canfd_txbuf_sts sts;
++	struct sk_buff *skb;
+ 
+ 	guard(spinlock_irqsave)(&priv->tx_lock);
+ 
+@@ -1727,6 +1963,19 @@ static void loongson_canfd_tx_interrupt(struct net_device *ndev)
+ 		processed = true;
+ 		switch (sts) {
+ 		case TX_BS_VALID:
++			skb = priv->can.echo_skb[buf_id];
++
++			/*
++			 * The controller does not latch a per-frame TX stamp,
++			 * so the instant the handler reads the counter is the
++			 * best estimate of the end of the frame.
++			 */
++			if (skb &&
++			    (skb_shinfo(skb)->tx_flags & SKBTX_IN_PROGRESS) &&
++			    READ_ONCE(priv->hwts.ready))
++				skb_hwtstamps(skb)->hwtstamp =
++						loongson_canfd_hwts_now(priv);
++
+ 			dummy_len = can_get_echo_skb(ndev, buf_id, NULL);
+ 			(void)dummy_len;
+ 			stats->tx_bytes += priv->tx_len[buf_id];
+@@ -1983,10 +2232,12 @@ static const struct net_device_ops loongson_canfd_netdev_ops = {
+ 	.ndo_open           = loongson_canfd_open,
+ 	.ndo_stop           = loongson_canfd_close,
+ 	.ndo_start_xmit     = loongson_canfd_start_xmit,
++	.ndo_hwtstamp_get   = can_hwtstamp_get,
++	.ndo_hwtstamp_set   = can_hwtstamp_set,
+ };
+ 
+ static const struct ethtool_ops loongson_canfd_ethtool_ops = {
+-	.get_ts_info = ethtool_op_get_ts_info,
++	.get_ts_info = can_ethtool_op_get_ts_info_hwts,
+ };
+ 
+ static const struct regmap_range loongson_canfd_reg_table_wr_range[] = {
+@@ -2129,6 +2380,7 @@ static int loongson_canfd_probe(struct platform_device *pdev)
+ 
+ 	priv = netdev_priv(ndev);
+ 	spin_lock_init(&priv->tx_lock);
++	spin_lock_init(&priv->hwts.lock);
+ 	priv->regmap = regmap;
+ 	priv->mem_res = mem_res;
+ 
+-- 
+2.56.1
+
